@@ -27,9 +27,10 @@ reference server.
 
 ## 1. What the cloud changes
 
-- **Default-deny firewalls.** Security groups (AWS), VPC firewall rules (GCP), and
-  NetworkPolicies (k8s) start closed. Your port is unreachable until you explicitly allow
-  it — for both ingress and, often, egress.
+- **Default-deny firewalls.** Security groups (AWS) and VPC firewall rules (GCP) start closed
+  for inbound traffic, and in Kubernetes the first NetworkPolicy that selects a Pod closes
+  it. Your port is unreachable until you explicitly allow it — for ingress and, in locked-down
+  environments, egress.
 - **NAT everywhere.** Outbound-from-private goes through a NAT gateway; the peer's source
   IP you observe is frequently a load balancer or NAT address, not the real client (see §4).
 - **Load balancers with their own lifetimes.** An LB sits between client and server and
@@ -53,16 +54,30 @@ Choosing the LB type is the first decision for a custom protocol.
   **Application Load Balancer**. Use it only if your protocol *is* HTTP/gRPC/WebSocket; a
   raw binary protocol won't work through it.
 
-**Idle timeouts are the trap.** Each LB closes connections with no traffic for some
-period — AWS NLB defaults to **350 s**, ALB to **60 s**, GCP backend services have their
-own. If your protocol leaves a connection idle longer than that, the LB sends a RST and
-your "stable" connection dies — often seen as a `RST` in capture (packet-analysis §8).
+**Idle timeouts are the trap.** Load balancers, NAT gateways, and stateful firewalls forget a
+connection that carries no traffic for a while:
+
+| On the path | Forgets after (default) | The next packet then gets |
+|---|---|---|
+| AWS NLB | TCP 350 s (60–6000 s; fixed for TLS listeners), UDP 120 s | `RST` |
+| AWS NAT gateway | 350 s | `RST` |
+| AWS ALB | 60 s (1–4000 s) | connection closed |
+| GCP VPC firewall | 10 min | no answer |
+| GCP passthrough LB | 60 s external, 10 min internal | possibly another backend, if they changed |
+| Azure Load Balancer | 4 min (up to 100 min) | no answer, unless TCP reset is enabled |
+
+Usually **nobody is told** when the timer expires. Both ends still see an open connection, and
+the failure shows up on the next send, minutes or hours later (packet-analysis §8). A server
+that only waits for data keeps such dead connections until its own idle timeout.
 
 The fix is an application-level **heartbeat shorter than the smallest idle timeout on the
 path** (design §8): e.g. PING every 20–30 s keeps the connection live and detects a dead
-peer. TCP keepalive can help but its defaults (hours) are far too long and not always
-honored by middleboxes; an application heartbeat is reliable. Also make sure the LB's
-timeout is **longer** than your heartbeat interval, with margin.
+peer. TCP keepalive also resets most of these timers, but its default (two hours) is far too
+long. Also make sure the LB's timeout is **longer** than your heartbeat interval, with margin.
+Check the numbers for your product: they change, and many are configurable.
+
+**A load balancer places connections, not requests.** Long-lived connections stay where they
+are after a scale-out, so new instances stay idle (production-readiness §3).
 
 Health checks: an L4 LB health-checks by opening a TCP connection (or sending a probe);
 your server must accept and (for an L7/HTTP check) answer it, or the LB marks the target
@@ -88,18 +103,32 @@ capture shows fragmentation or ICMP errors.
 
 ## 4. Seeing the real client IP
 
-Behind an L4 LB or NAT, the source IP your server sees is the **LB/NAT address**, not the
-client's. This quietly breaks anything that depends on the client IP — including the
-**per-IP connection cap** in `framed_protocol.py` (every connection appears to come from
-one address, so the cap either does nothing or throttles everyone).
+Behind an L4 LB or NAT, the source IP your server sees may be the **LB/NAT address** instead
+of the client's, depending on settings that are easy to miss:
 
-Options:
+- **AWS NLB:** keeps the client address for instance targets and for UDP. For IP targets over
+  TCP/TLS it doesn't, unless you set the target group attribute `preserve_client_ip.enabled`.
+- **GCP passthrough LB:** always keeps it.
+- **Kubernetes:** `externalTrafficPolicy: Cluster` (the default) may replace it with a node's
+  address. `Local` keeps it, and in return uses only nodes that run one of your Pods.
+- **NAT** in front of the clients: an office or a mobile network shares one address, and
+  nothing on your side can change that.
+
+Getting this wrong quietly breaks anything that depends on the client IP — including the
+**per-IP connection cap** in `framed_protocol.py`: every connection appears to come from one
+address, and the cap throttles everyone together.
+
+If the address is not preserved:
 - **PROXY protocol** (v1/v2): the LB prepends a small header with the real client address
-  before your bytes. AWS NLB and many proxies support it. Your server must parse and strip
-  that header *before* the protocol handshake, then use the real IP for limits and logs.
-- **Cloud-native preservation**: some LBs can preserve the client IP directly
-  (e.g. NLB with client-IP preservation, or GCP passthrough LB which preserves it).
+  before your bytes. AWS NLB (v2 only) and many proxies support it. Your server must parse and
+  strip that header first, before TLS and the protocol handshake, then use the real IP for
+  limits and logs. Accept it only from the LB's own addresses: anyone else can write whatever
+  client address they like into it.
 - For HTTP/L7, the `X-Forwarded-For` header carries it (but that's the HTTP case).
+- For shared NAT addresses, limit per authenticated identity and keep the per-IP cap generous.
+
+One side effect of preserved addresses: a target that connects to its own load balancer may be
+routed back to itself, and that connection fails.
 
 If you rely on per-IP limits or IP-based logging in production, decide which of these
 you're using — don't assume `getpeername()` is the client.
@@ -109,11 +138,13 @@ you're using — don't assume `getpeername()` is the client.
 - **Subnets**: public (route to an Internet Gateway) vs private (egress via NAT Gateway).
   Put servers in private subnets; expose them through an LB in public subnets.
 - **Security groups** (stateful, attached to ENIs): allow your port inbound from the LB's
-  SG. Return traffic is automatic (stateful). Start from deny; add the minimum.
+  SG. Return traffic is automatic (stateful). Start from deny; add the minimum. Give an NLB
+  its security group when you create it; it can't be added later. Without one, the targets
+  have to allow the clients' own addresses wherever the client IP is preserved.
 - **Network ACLs** (stateless, per-subnet): a coarser, stateless layer — remember to allow
   ephemeral return ports if you use them.
-- **NLB vs ALB**: NLB (L4) for custom TCP/UDP; ALB (L7) only for HTTP-family. NLB idle
-  timeout 350 s → heartbeat well under that.
+- **NLB vs ALB**: NLB (L4) for custom TCP/UDP; ALB (L7) only for HTTP-family. Both the NLB
+  and the NAT gateway forget idle connections after 350 s → heartbeat well under that.
 - **MTU**: within a VPC up to 9001 (jumbo) is possible, but paths crossing certain
   boundaries fall back to 1500; don't assume jumbo end to end.
 - **PrivateLink** exposes a service across VPCs/accounts without public exposure — good for
@@ -128,8 +159,8 @@ you're using — don't assume `getpeername()` is the client.
 - **Load balancing**: the **passthrough Network LB** (L4) preserves the protocol and the
   client IP — the right choice for a raw protocol; the **Application LB** (L7) is for
   HTTP-family. Backend services define health checks and timeouts.
-- **MTU**: VPC MTU is configurable (1460 default historically, up to 8896); keep the whole
-  path consistent.
+- **MTU**: VPC MTU is configurable (1460 by default, up to 8896); keep the whole path
+  consistent.
 - **Private Service Connect** is the cross-VPC private-exposure analogue to PrivateLink.
 
 ## 7. Kubernetes and the CNI
@@ -139,10 +170,10 @@ without NAT (a flat network), implemented by a **CNI plugin** (Calico, Cilium, f
 AWS VPC CNI, …). What this means for your protocol:
 
 - **Services and kube-proxy.** A `ClusterIP` Service is a stable virtual IP load-balanced
-  across Pods by kube-proxy (iptables or IPVS). For most client/server protocols this is
-  fine. For **peer-to-peer or stateful** protocols where clients need to address individual
-  Pods, use a **headless Service** (`clusterIP: None`) so DNS returns each Pod's IP, or a
-  StatefulSet with stable Pod DNS names.
+  across Pods by kube-proxy (iptables by default, nftables, or the deprecated IPVS mode). For
+  most client/server protocols this is fine. For **peer-to-peer or stateful** protocols where
+  clients need to address individual Pods, use a **headless Service** (`clusterIP: None`) so
+  DNS returns each Pod's IP, or a StatefulSet with stable Pod DNS names.
 - **External exposure.** `LoadBalancer`-type Services provision a cloud L4 LB (with all the
   idle-timeout/PROXY-protocol caveats above); `NodePort` exposes a port on every node;
   Ingress is L7 (HTTP) and not for raw protocols.
@@ -150,23 +181,28 @@ AWS VPC CNI, …). What this means for your protocol:
   and keep UDP datagrams small.
 - **NetworkPolicy.** By default all Pod traffic is allowed; a NetworkPolicy switches the
   selected Pods to default-deny, after which you must explicitly allow your port from the
-  client Pods. Cilium/Calico add richer policy. Lock this down for a production service.
-- **Probes map to your protocol's liveness/readiness** (production-readiness §2). A TCP
-  `readinessProbe` on your port gates whether the Service routes to the Pod; a
-  `livenessProbe` restarts a wedged Pod. Make readiness reflect "bound, warmed up, below
-  the connection cap"; don't let a liveness probe kill a Pod that's merely busy.
-- **Graceful shutdown is the big one.** On a rolling deploy or scale-down, Kubernetes sends
-  `SIGTERM`, removes the Pod from Service endpoints, waits `terminationGracePeriodSeconds`,
-  then `SIGKILL`s. To avoid dropping in-flight connections:
-  - Handle SIGTERM by draining (stop accepting, finish in-flight) — exactly what
-    `Server.shutdown()` + drain does.
-  - Set `terminationGracePeriodSeconds` ≥ your `drain_timeout` so the drain can complete.
-  - Optionally add a `preStop` hook sleep so the Pod is removed from endpoints *before* it
-    stops accepting, closing the small race where the LB still sends new connections.
-  - Flip readiness to "not ready" on SIGTERM so traffic stops being routed immediately.
+  client Pods — and, if clients come in through a load balancer, from their networks with an
+  `ipBlock`. Some CNIs ignore policies without a warning, so test that a forbidden connection
+  really fails. Cilium/Calico add richer policy. Lock this down for a production service.
+- **Probes map to your protocol's liveness/readiness** (production-readiness §2). A
+  `readinessProbe` gates whether the Service routes to the Pod; a `livenessProbe` restarts a
+  wedged Pod. A TCP probe only shows that the port is open. For "bound, warmed up, below the
+  connection cap", use an exec probe that speaks your protocol, or a small HTTP health port.
+  Don't let a liveness probe kill a Pod that's merely busy.
+- **Graceful shutdown is the big one.** On a rolling deploy or scale-down, two things start
+  *at the same time*: Kubernetes takes the Pod out of the Service endpoints, which needs a
+  moment to reach every node and load balancer; and the kubelet runs the `preStop` hook and
+  then sends `SIGTERM`. `SIGKILL` follows `terminationGracePeriodSeconds` after the *start*, so
+  the `preStop` time counts. To avoid dropping connections:
+  - Add a `preStop` sleep (`sleep: { seconds: 5 }`), so the Pod keeps accepting while its
+    removal spreads. With a cloud LB, cover the time its health check needs to notice.
+  - Handle SIGTERM by draining (stop accepting, send idle peers away, finish in-flight) —
+    exactly what `Server.shutdown()` + drain does. Established connections survive the endpoint
+    removal: normally they end only when your server ends them.
+  - Set `terminationGracePeriodSeconds` ≥ `preStop` + `drain_timeout` + a margin.
 
 `assets/k8s-deployment.yaml` shows a Deployment + Service + NetworkPolicy with these
-probes, the grace period aligned to the drain timeout, and a preStop hook.
+probes, the grace period aligned to preStop and drain, and the client IP preserved.
 
 ## 8. Deployment checklist
 
@@ -177,11 +213,15 @@ probes, the grace period aligned to the drain timeout, and a preStop hook.
       LB timeout has margin above it. (§2; design §8)
 - [ ] Overlay/path MTU confirmed; UDP datagrams kept small; ICMP "frag needed" not blocked
       (or MSS clamped). (§3; pitfalls §11.3)
-- [ ] Real client IP recovered (PROXY protocol or client-IP preservation) if per-IP limits
-      or IP logging are used. (§4)
+- [ ] Checked which client IP the server really sees; recovered it (client-IP preservation,
+      `externalTrafficPolicy: Local`, PROXY protocol) if per-IP limits or IP logging are used.
+      (§4)
 - [ ] Health/readiness/liveness probes wired to the protocol; readiness reflects capacity
       and flips on shutdown. (§7; production-readiness §2)
-- [ ] SIGTERM triggers graceful drain; `terminationGracePeriodSeconds` ≥ drain timeout;
-      preStop hook closes the endpoint-removal race. (§7; production-readiness §3)
+- [ ] SIGTERM triggers graceful drain; preStop sleep covers the endpoint removal;
+      `terminationGracePeriodSeconds` ≥ preStop + drain timeout + margin. (§7;
+      production-readiness §3)
+- [ ] Long-lived connections have a maximum age, so load spreads after a scale-out. (§2;
+      production-readiness §3)
 - [ ] Reconnection + retries with backoff/jitter and idempotency, since instance/Pod IPs
       are ephemeral. (§1; pitfalls §8)

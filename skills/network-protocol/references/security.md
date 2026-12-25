@@ -51,7 +51,24 @@ sock = ctx.wrap_socket(raw_sock, server_hostname=host)
 - **Validate the certificate chain and the hostname.** Hostname verification is separate
   from chain validation; both are required.
 - **mTLS (mutual TLS):** for service-to-service auth, have both sides present and verify
-  certificates.
+  certificates. That tells you *who* connected, not what they may do: every certificate from
+  that CA gets in, so check the identity in it (SAN) against what it is allowed to do.
+- **A private CA must issue complete certificates.** Python 3.13+ verifies strictly and
+  rejects certificates without key identifiers ("Missing Authority Key Identifier") and CAs
+  without KeyUsage. Fix the certificates, not the check (`_make_tls_materials` in
+  `assets/test_protocol.py` shows a set that passes).
+- **ALPN:** agree on the application protocol inside the TLS handshake
+  (`ctx.set_alpn_protocols(["npro/1"])`). Nobody on the path can downgrade it, and a client
+  can't be tricked into talking to a different service with the same certificate. Check
+  `selected_alpn_protocol()` on both sides: with Python/OpenSSL a mismatch does not fail the
+  handshake, it just leaves the value `None`.
+- **Truncation:** anyone on the path can end a TLS connection with a forged TCP `FIN` or
+  `RST`, and the stream just looks shorter. `close_notify` tells a real end from a cut, so
+  send it before closing (Python: `sock.unwrap()`); strict peers report an error without it.
+  Many APIs hide a missing one (Python's `recv` returns `b""` either way). If "that was
+  everything" matters, say it in the protocol: a last-message flag, a count, or `BYE`.
+- **Don't compress secrets together with data the peer controls** before encrypting: the
+  compressed length reveals the secret (CRIME, BREACH).
 - **Layering:** TLS gives you a secure byte stream; your framing (length-prefix, etc.) sits
   *inside* the TLS stream exactly as it would over plain TCP. With TLS/QUIC you generally do
   **not** need your own checksums or MACs — the transport provides integrity.
@@ -85,9 +102,13 @@ sock = ctx.wrap_socket(raw_sock, server_hostname=host)
 
 An attacker can capture and re-send valid ciphertext/messages.
 
-- **Within a session:** include monotonically increasing sequence numbers or per-message
-  nonces; reject duplicates or out-of-window values (pitfalls §10.4). AEAD with a unique
-  nonce per message also defeats reordering/replay if you check the counter.
+- **Within a session:** TLS and QUIC already reject replayed and reordered records. Without
+  them, include monotonically increasing sequence numbers or per-message nonces; reject
+  duplicates or out-of-window values (pitfalls §10.4). AEAD with a unique nonce per message
+  also defeats reordering/replay if you check the counter.
+- **0-RTT is the exception:** early data in TLS 1.3 and QUIC can be recorded and sent again,
+  and the server can't tell the copies apart. Accept only requests that are harmless to
+  repeat, or leave 0-RTT off.
 - **Across sessions / for authentication:** include a server-provided random **nonce** /
   challenge in the handshake so a captured handshake can't be replayed; or a **timestamp**
   with a bounded acceptance window plus a seen-nonce cache to reject duplicates inside the
@@ -105,7 +126,8 @@ content via timing (it returns early on the first mismatch), enabling a timing a
 if received_token == expected_token: ...
 ```
 ```python
-# RIGHT — constant-time
+# RIGHT — constant-time. Pass bytes: a str with a non-ASCII character raises TypeError, so
+# one odd token from a peer would crash the handler.
 import hmac
 if hmac.compare_digest(received_token, expected_token): ...
 ```
@@ -137,11 +159,12 @@ A single peer must not be able to exhaust your CPU, memory, or fds.
   size and stop decompressing past the limit. A few KB can expand to many GB.
 - **Slowloris / slow-read / slow-write:** a peer that sends/reads one byte at a time ties up
   a connection indefinitely. Defend with per-connection idle and total-operation timeouts
-  (§transport-and-io §5), a minimum-throughput requirement, and a cap on concurrent
-  connections.
-- **Connection / request floods:** limit concurrent connections per source, total
-  connections, and in-flight requests per connection; apply rate limiting; shed load with an
-  explicit error rather than falling over.
+  (transport §5), a minimum-throughput requirement, and a cap on concurrent connections.
+  Closing needs a deadline too: a peer can trickle bytes into your final drain (pitfalls §5.2).
+- **Connection / request floods:** limit concurrent connections per source (for IPv6: per
+  /64, transport §12), total connections, and in-flight requests per connection; apply rate
+  limiting; shed load with an explicit error rather than falling over. A cancelled request
+  counts until its work has stopped (design §7).
 - **Amplification (UDP):** never send a response larger than the request to an unverified
   source; require a handshake/cookie first (pitfalls §11.4).
 - **Algorithmic-complexity attacks:** untrusted input that drives hashing (hash-flooding),
@@ -165,7 +188,9 @@ For text/line-based protocols:
 ## 9. Secure defaults & operational hygiene
 
 - **Fail closed**, not open: errors and unknowns deny rather than allow.
-- **Don't log secrets** (tokens, keys, passwords, full payloads with PII).
+- **Don't log secrets** (tokens, keys, passwords, full payloads with PII). Make sure
+  `SSLKEYLOGFILE` is not set in production: Python's `create_default_context()` then writes
+  every session key to that file without being asked.
 - **Generic errors outward, detail inward:** untrusted peers get a generic error; full
   detail goes to your logs/metrics.
 - **Least privilege:** authenticate and authorize before performing privileged actions or

@@ -19,6 +19,7 @@ bugs in `references/pitfalls.md` refer to. Examples are Python/pseudocode;
 10. [Resource management](#10-resource-management)
 11. [Platform differences](#11-platform-differences)
 12. [IPv6, dual-stack, and name resolution](#12-ipv6-dual-stack-and-name-resolution)
+13. [QUIC, WebSocket, Unix domain and raw sockets](#13-quic-websocket-unix-domain-and-raw-sockets)
 
 ---
 
@@ -58,10 +59,9 @@ parsing code works for blocking and async.
 
 **Server:**
 ```python
-ls = socket.socket(AF_INET, SOCK_STREAM)
-ls.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)   # rebind through TIME_WAIT (pitfalls §5.3)
-ls.bind((host, port))
-ls.listen(backlog)
+# socket + SO_REUSEADDR (Unix only, pitfalls §5.3) + IPV6_V6ONLY=0 (§12) + bind + listen
+ls = socket.create_server(("::", port), family=socket.AF_INET6, backlog=backlog,
+                          dualstack_ipv6=True)
 while running:
     try:
         conn, addr = ls.accept()
@@ -76,9 +76,9 @@ while running:
 
 **Client:**
 ```python
-sock = socket.socket(AF_INET, SOCK_STREAM)
-sock.settimeout(connect_timeout)            # connect needs its own timeout (pitfalls §8.1)
-sock.connect((host, port))                  # may need retry-with-backoff at startup (§5.5)
+# Resolves the name and tries every address, v6 and v4 (§12). connect needs its own timeout
+# (pitfalls §8.1), here per address, and may need retry-with-backoff at startup (pitfalls §5.5).
+sock = socket.create_connection((host, port), timeout=connect_timeout)
 sock.settimeout(io_timeout)
 ```
 
@@ -99,6 +99,30 @@ or deadline-based timeout for all subsequent I/O.
 
 Rule: **never do a blocking call on the event-loop thread** (I/O, DNS, `connect`, disk).
 Offload to a thread pool or use the async variant.
+
+The same rules in asyncio, with the I/O-free parser from `assets/framed_protocol.py`:
+
+```python
+async def handle(reader, writer):
+    frames = FrameReader(max_payload=64 * 1024)
+    try:
+        while data := await asyncio.wait_for(reader.read(64 * 1024), timeout=60):  # b"" = EOF
+            frames.feed(data)
+            for frame in frames.read_frames():
+                writer.write(encode_frame(MsgType.DATA, frame.payload))
+                await asyncio.wait_for(writer.drain(), timeout=60)  # backpressure
+        if frames.buffered_bytes:
+            raise FramingError("peer closed in the middle of a frame")
+    except (ProtocolError, asyncio.TimeoutError, OSError) as exc:
+        log.info("dropping connection: %r", exc)
+    finally:
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), timeout=2)
+        except (asyncio.TimeoutError, OSError):
+            writer.transport.abort()                # a peer that won't read can't pin us
+```
+A real server also needs the handshake and the connection caps that `Server` shows.
 
 ## 4. Event loops
 
@@ -131,21 +155,32 @@ connection. Coordinate the idle timeout with the heartbeat interval (idle ≈ 2�
 To avoid losing the final bytes (pitfalls §5.2):
 
 ```python
-def graceful_close(sock):
+def graceful_close(sock, limit=2.0):
+    # One deadline for ALL reads: a timeout per read restarts with every byte that a
+    # trickling peer sends, and never ends.
+    deadline = time.monotonic() + limit
     try:
         sock.shutdown(socket.SHUT_WR)   # send FIN: "I'm done writing"
-        # optionally drain remaining inbound until EOF so the peer can finish:
-        sock.settimeout(drain_timeout)
-        while sock.recv(4096):
-            pass
+        while (left := deadline - time.monotonic()) > 0:
+            sock.settimeout(left)
+            if not sock.recv(4096):     # EOF: the peer has read everything
+                break
     except OSError:
         pass
     finally:
         sock.close()                    # always close, even on error paths (rule 10)
 ```
 
+Over TLS, send `close_notify` before the FIN (Python: `sock.unwrap()`; security §1).
+
 Avoid `SO_LINGER` with timeout 0 unless you intend an abortive reset (RST). Decide and
 document who closes first (that side pays the `TIME_WAIT`, pitfalls §5.3).
+
+**Stopping a whole server** also means waking the readers that sit on idle connections. Don't
+rely on `shutdown()` from another thread for that: it wakes a blocked `recv` on Linux but not
+on Windows. And never `close()` a socket another thread is using: its fd number may be reused
+at once. Let every reader wait for two things, its socket and a wake-up signal (a socketpair
+or eventfd; in async runtimes, cancel the task). `Server` in the reference library does this.
 
 ## 7. TCP tuning
 
@@ -153,8 +188,12 @@ document who closes first (that side pays the `TIME_WAIT`, pitfalls §5.3).
   Leave Nagle on for bulk throughput. Best of all: send each message in one `write`.
 - **`SO_KEEPALIVE` + `TCP_KEEPIDLE`/`KEEPINTVL`/`KEEPCNT`:** OS-level dead-peer detection;
   defaults are often hours, so tune them or use app heartbeats (pitfalls §5.1).
-- **`SO_REUSEADDR`:** servers, to rebind through `TIME_WAIT`. **`SO_REUSEPORT`:** to spread
-  accepts across processes (different purpose).
+- **`TCP_USER_TIMEOUT` (Linux):** how long sent data may stay unacknowledged before the
+  connection fails. Without it, writing to a vanished peer takes about 15 minutes to report
+  an error (pitfalls §5.4).
+- **`SO_REUSEADDR`:** Unix servers, to rebind through `TIME_WAIT`. On Windows the flag means
+  something else and is unsafe (pitfalls §5.3). **`SO_REUSEPORT`:** to spread accepts across
+  processes (different purpose).
 - **`SO_RCVBUF`/`SO_SNDBUF`:** socket buffer sizes; the OS usually auto-tunes — change only
   with evidence.
 - **`SO_NOSIGPIPE` (macOS/BSD)** or `MSG_NOSIGNAL` per send (Linux): avoid `SIGPIPE`
@@ -186,7 +225,8 @@ data, peer = us.recvfrom(65535)          # one call = one datagram (boundaries p
   connections.
 - **Never share one socket across threads without synchronization** (pitfalls §6.6): give
   each socket a single owner, or serialize writes through a queue/lock. Keep per-connection
-  parser state owned by exactly one task.
+  parser state owned by exactly one task. Over TLS, separate reader and writer threads are
+  not safe either, unless the TLS library says so.
 
 ## 10. Resource management
 
@@ -231,9 +271,11 @@ address per hostname hangs on real networks. The rules:
   inheriting the platform default, or bind two sockets (one per family) for full control.
 - **Normalize peer addresses before comparing or rate-limiting.** The same v4 client can
   appear as `1.2.3.4` on a v4 socket and `::ffff:1.2.3.4` on a dual-stack socket. If you
-  key per-IP limits, logs, or ACLs on the raw string (as the reference server's per-IP cap
-  does), map v4-mapped v6 addresses back to plain v4 first — otherwise limits silently
-  split across two keys.
+  key per-IP limits, logs, or ACLs on the raw string, map v4-mapped v6 addresses back to
+  plain v4 first — otherwise limits silently split across two keys.
+- **Rate-limit IPv6 by /64, not by address.** One host usually controls a whole /64 and can
+  use a new address for every connection, so a per-address limit never triggers. (The
+  reference server's per-IP cap does both, see `_source_key`.)
 - **Don't parse or store addresses in v4-shaped fields.** Wire formats, logs, and configs
   need to hold both `a.b.c.d` and full v6 forms (and v6 literals in URLs need brackets:
   `[2001:db8::1]:9000`). Reserving 4 bytes for "the IP" is a versioning trap (design §5).
@@ -246,3 +288,47 @@ address per hostname hangs on real networks. The rules:
   run the suite against `::1` too, and against a hostname that resolves to both. The MTU
   differs as well (v6 minimum is 1280 bytes, and there is no on-path fragmentation), which
   is one more reason for the ≲1200-byte UDP guidance (pitfalls §11.3).
+
+## 13. QUIC, WebSocket, Unix domain and raw sockets
+
+What is different from plain TCP/UDP. Everything not listed (bounds, timeouts, validation)
+applies unchanged.
+
+**QUIC** — always a library (quic-go, quinn, msquic, aioquic), never hand-rolled.
+- A stream is a byte stream: frame inside it, or use one stream per message. There is no
+  ordering *between* streams.
+- The peer learns of a new stream only when data arrives on it. If the side that opened it
+  waits for the other to speak first, both wait forever.
+- TLS 1.3 is built in, so you need a certificate, and an ALPN name is mandatory.
+- NATs forget idle UDP flows quickly: send a keepalive about every 30 seconds.
+- Some networks block UDP. Decide whether you need a TCP+TLS fallback.
+- A load balancer that hashes addresses breaks connection migration; it has to route by
+  connection ID.
+
+**WebSocket** — a message protocol over HTTP infrastructure.
+- Message boundaries are preserved, but set the maximum message size yourself: library
+  defaults range from 1 MiB to unlimited.
+- Check the `Origin` header during the handshake. CORS does not cover WebSockets, so any web
+  page can open one to your server with the visitor's cookies.
+- Browser code can't set an `Authorization` header or send pings. Send a short-lived token
+  as the first message (URLs end up in logs), and let the server send the pings, more often
+  than the proxy's idle timeout (often 60 s).
+- `send()` in the browser never blocks: watch `bufferedAmount` for backpressure.
+
+**Unix domain socket** — same host only, no TLS needed, stream sockets need framing as usual.
+- The socket file outlives the process, and `bind` then fails with `EADDRINUSE`. Remove it
+  before `bind`, but only after a `connect` to it was refused; otherwise you cut off a server
+  that is still running. `SO_REUSEADDR` does not help here.
+- Access control is file permissions. Put the socket into a directory only the right users
+  can enter: a `chmod` after `bind` leaves a gap. The kernel can tell you who connected:
+  `SO_PEERCRED` (Linux), `getpeereid` (BSD/macOS).
+- The path is limited to about 100 bytes. Linux abstract sockets (leading NUL) have no
+  permissions at all.
+
+**Raw socket** — ICMP, custom IP protocols, packet tools; only on networks you may test.
+- Needs root or `CAP_NET_RAW`: open it first, then drop the privilege. Windows does not send
+  TCP over raw sockets at all.
+- You receive every matching packet of the host, not only your replies, so filter by address
+  and ID. On IPv4 the data starts with the IP header, whose length varies; on IPv6 it doesn't.
+- The kernel knows nothing of a TCP connection you build by hand and answers the peer with
+  `RST` (packet-analysis §5).

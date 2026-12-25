@@ -11,7 +11,8 @@ silently.
 - [ ] Messages are framed (length-prefix or delimiter); the code does **not** assume one
       `recv` = one message. (pitfalls §1.1)
 - [ ] The parser is **incremental**: it handles a 1-byte chunk and many-messages-in-one-
-      chunk identically. There's a test proving both. (pitfalls §1.1, §7; testing §2)
+      chunk identically. There's a test proving both. (golden rule 7; pitfalls §1.1;
+      testing §2)
 - [ ] If delimiter framing is used, the delimiter is escaped or excluded from payloads.
       (pitfalls §1.2)
 - [ ] What the `length` field covers is defined unambiguously and pinned by a golden vector.
@@ -21,6 +22,9 @@ silently.
 - [ ] All reads use a `read_exactly`-style loop; `recv == 0`/empty is treated as EOF.
       (pitfalls §2.1, §2.3)
 - [ ] All writes loop over short writes (or use `sendall`/`write_all`). (pitfalls §2.2)
+- [ ] EOF in the middle of a message is reported as truncation, not as a normal close.
+      (pitfalls §2.3)
+- [ ] After a failed or timed-out write, the connection refuses further sends. (pitfalls §2.4)
 
 ## Encoding
 - [ ] Multi-byte integers use a fixed byte order (big-endian); no struct is dumped raw to
@@ -42,11 +46,14 @@ silently.
 - [ ] A timeout/deadline exists on connect, read, and write; nothing can hang forever.
       (pitfalls §8.1; transport §5)
 - [ ] An application-level heartbeat (or tuned TCP keepalive) detects a vanished/half-open
-      peer within a bounded time. (pitfalls §5.1; design §8)
+      peer within a bounded time, and comes more often than the shortest idle timeout on the
+      path. (pitfalls §5.1; design §8; cloud §2)
 - [ ] Graceful shutdown uses `shutdown` then drains before `close`; the final message isn't
-      lost. (pitfalls §5.2; transport §6)
-- [ ] Server sets `SO_REUSEADDR`; restart doesn't fail on `EADDRINUSE`. (pitfalls §5.3)
-- [ ] The accept loop survives per-connection errors and backs off on fd exhaustion.
+      lost, and one deadline for the whole drain keeps a trickling peer from blocking it.
+      (pitfalls §5.2; transport §6)
+- [ ] Restart doesn't fail on `EADDRINUSE`: the server sets `SO_REUSEADDR` on Unix, and never
+      on Windows. (pitfalls §5.3)
+- [ ] The accept loop survives per-connection errors, including fd and thread exhaustion.
       (pitfalls §5.5)
 
 ## OS & signals (POSIX)
@@ -62,7 +69,8 @@ silently.
 - [ ] Edge-triggered loops drain until `EAGAIN`; writability is registered only when there's
       queued data. (pitfalls §6.3)
 - [ ] No socket is written from multiple threads without serialization; per-connection state
-      has a single owner. (pitfalls §6.6)
+      has a single owner. A TLS connection is used by only one thread at a time, in both
+      directions. (pitfalls §6.6)
 - [ ] The design can't deadlock with both sides writing without reading. (pitfalls §6.5)
 - [ ] Tested under a race detector. (testing §9)
 
@@ -78,7 +86,8 @@ silently.
 
 ## Versioning & evolution
 - [ ] A protocol identifier (magic) and version are in the handshake; versions are
-      negotiated. (pitfalls §12.1; design §5)
+      negotiated, enforced afterwards, and protected from downgrades. (pitfalls §12.1;
+      design §5)
 - [ ] Unknown message types/fields have defined handling (ignore vs error per class).
       (pitfalls §10.2, §12.3)
 - [ ] Changes are backward-compatible; no field tag/meaning is repurposed. (pitfalls §12.2)
@@ -86,12 +95,17 @@ silently.
 ## Security (unless a closed, fully-trusted environment — state it if so)
 - [ ] TLS (or QUIC) is used; certificate chain **and** hostname are verified; verification
       is never disabled. (security §1)
+- [ ] TLS is closed with `close_notify`, and a cut-off stream can't pass for a complete one
+      where that matters. (security §1)
 - [ ] Authentication happens over the encrypted channel before privileged actions; secrets
-      aren't sent in plaintext. (security §2)
+      aren't sent in plaintext. With mTLS, the identity in the certificate is authorized too,
+      not just its signature. (security §1-2)
 - [ ] Secret/token/MAC comparisons are constant-time. (security §5)
-- [ ] Replay is mitigated (nonces/sequence numbers/timestamps as appropriate). (security §4)
+- [ ] Replay is mitigated (nonces/sequence numbers/timestamps as appropriate); 0-RTT is off
+      or limited to requests that are harmless to repeat. (security §4)
 - [ ] DoS vectors are handled: bounded allocation, decompression-bomb cap, slowloris
-      timeouts, UDP amplification prevention, algorithmic-complexity safety. (security §7)
+      timeouts, UDP amplification prevention, algorithmic-complexity safety, cancelled requests
+      counted until their work stops. (security §7)
 - [ ] Text protocols sanitize control characters; framing is unambiguous (no smuggling).
       (security §8)
 - [ ] Errors fail closed; outward error messages are generic; secrets aren't logged.
@@ -117,8 +131,8 @@ silently.
       short per-attempt connect timeouts. (transport §12)
 - [ ] Server binding is deliberately dual-stack or per-family; IPV6_V6ONLY is set
       explicitly, not inherited from the platform default. (transport §12)
-- [ ] Per-IP limits, logs, and ACLs normalize v4-mapped v6 addresses to one key.
-      (transport §12)
+- [ ] Per-IP limits, logs, and ACLs normalize v4-mapped v6 addresses to one key; IPv6 limits
+      count per /64. (transport §12)
 - [ ] Wire format, config, and logs can hold IPv6 addresses; v6 literals bracketed in
       URLs. (transport §12; design §5)
 - [ ] Tests run against ::1 as well as 127.0.0.1. (transport §12)
@@ -134,10 +148,15 @@ silently.
       work; per-source limits considered. (production-readiness §3)
 - [ ] A separate, short handshake timeout guards against slowloris, distinct from the
       steady-state idle timeout. (production-readiness §3; security §7)
-- [ ] Graceful drain on SIGTERM: stop accepting, finish in-flight to a deadline, then exit.
+- [ ] Graceful drain on SIGTERM: stop accepting, send idle peers away, finish in-flight to a
+      deadline, then exit. Whoever sends the SIGKILL waits longer than that.
+      (production-readiness §3; cloud §7)
+- [ ] Long-lived connections have a maximum age with jitter, so load spreads after a scale-out.
       (production-readiness §3)
-- [ ] The total memory ceiling (`max_connections × (max_payload + queue)`) is computed and
-      fits; the fd cap sits below `ulimit -n`. (production-readiness §4)
+- [ ] Certificates renew and reload automatically; expiry is alerted on weeks ahead.
+      (production-readiness §6)
+- [ ] The total memory ceiling (`max_connections × (max_payload + queue)`, counting every
+      copy) is computed and fits; the fd cap sits below `ulimit -n`. (production-readiness §4)
 - [ ] All limits and timeouts are configuration with safe defaults, validated at startup.
       (production-readiness §5)
 - [ ] Retries are backoff+jitter on idempotent operations only; clean-close vs timeout vs
@@ -145,9 +164,10 @@ silently.
 - [ ] A version-rollout plan exists (negotiated versions, readers-before-writers,
       reversible). (production-readiness §7)
 - [ ] Load test (including beyond the cap), soak test for leaks, and a network-fault test
-      have been run. (production-readiness §8; testing §7, §10)
+      have been run. (production-readiness §8; testing §7, §10-11)
 - [ ] Startup logs the effective config; alerts and a symptom→first-check runbook exist.
       (production-readiness §9)
+- [ ] Running in a cloud or Kubernetes: the deployment checklist is done as well. (cloud §8)
 
 ## Spec & tests
 - [ ] A written spec exists: frame diagram, field table, message types, state diagram,

@@ -2,17 +2,28 @@
 # on Kubernetes with the production-readiness concepts wired in. Adjust image, names, and
 # limits for your environment. See references/cloud-and-orchestration.md §7.
 #
-# Validate locally:  kubectl apply --dry-run=client -f k8s-deployment.yaml
+# Image: the server is a single file, and `serve` reads the env below. USER must be numeric,
+# otherwise runAsNonRoot refuses to start the container.
+#   FROM python:3.13-slim
+#   COPY framed_protocol.py /app/
+#   USER 65532
+#   ENTRYPOINT ["python3", "-B", "/app/framed_protocol.py", "serve"]
+#
+# Certificate:  kubectl create secret tls npro-server-tls --cert=tls.crt --key=tls.key
+#               (read at startup, so roll the Deployment after renewing it)
+# Validate:     kubectl apply --dry-run=server -f k8s-deployment.yaml
+#               (kubectl needs to reach a cluster even for --dry-run=client)
 #
 # What to notice (each maps to a section of the skill):
-#   * terminationGracePeriodSeconds >= the server's drain_timeout, so SIGTERM-triggered
-#     graceful drain (Server.shutdown) can finish in-flight connections before SIGKILL.
-#   * preStop sleep removes the Pod from Service endpoints BEFORE it stops accepting,
-#     closing the race where the load balancer still sends new connections.
+#   * terminationGracePeriodSeconds covers the preStop sleep AND the server's drain_timeout,
+#     so the SIGTERM-triggered graceful drain (Server.shutdown) finishes before SIGKILL.
+#   * The preStop sleep keeps the Pod accepting while its endpoint is being removed. That
+#     removal starts at the same moment and needs time to reach every node and load balancer.
 #   * readinessProbe gates Service routing; livenessProbe is deliberately lenient so a
 #     merely-busy Pod is not killed.
-#   * NetworkPolicy makes the app default-deny and allows only the client + DNS.
-#   * limits/timeouts are passed as env (externalized config), not baked into the image.
+#   * NetworkPolicy makes the app default-deny and allows only the clients + DNS.
+#   * limits/timeouts are passed as env (externalized config), not baked into the image, and
+#     max_connections x max_payload fits into the memory limit.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -27,29 +38,44 @@ spec:
     metadata:
       labels: { app: npro-server }
     spec:
-      # Must be >= the server's drain_timeout (default 30s) so the drain completes.
+      # Must be >= preStop (5s) + drain_timeout (30s) + a margin: the preStop time counts too.
       terminationGracePeriodSeconds: 40
+      volumes:
+        - name: tls
+          secret: { secretName: npro-server-tls }
       containers:
         - name: server
           image: your-registry/npro-server:1.0.0
           ports:
             - name: npro
               containerPort: 9000
-          # Externalized limits/timeouts (cloud-and-orchestration §1; production-readiness §5).
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+          # Externalized limits/timeouts (production-readiness §5).
           env:
+            # Keep this explicit: a Service named "npro" would inject NPRO_PORT=tcp://...
+            - { name: NPRO_PORT,                   value: "9000" }
+            - { name: NPRO_TLS_CERT,               value: "/tls/tls.crt" }
+            - { name: NPRO_TLS_KEY,                value: "/tls/tls.key" }
             - { name: NPRO_MAX_CONNECTIONS,        value: "1000" }
             - { name: NPRO_MAX_CONNECTIONS_PER_IP, value: "50" }
+            # 1000 connections x 64 KiB peak below 300 MiB (measured, with TLS). The library's
+            # default of 8 MiB would let clients drive this Pod into its memory limit.
+            - { name: NPRO_MAX_PAYLOAD,            value: "65536" }
             - { name: NPRO_IDLE_TIMEOUT,           value: "60" }
             - { name: NPRO_HANDSHAKE_TIMEOUT,      value: "10" }
             - { name: NPRO_DRAIN_TIMEOUT,          value: "30" }
-          # Remove the Pod from endpoints, then pause briefly before SIGTERM so in-flight
-          # routing settles. The server still drains on SIGTERM regardless.
+          # Keep accepting until the endpoint removal has spread; SIGTERM comes after this.
+          # Raise it to what your load balancer needs to notice (health-check interval x
+          # threshold), and terminationGracePeriodSeconds with it. The built-in sleep needs
+          # no shell in the image (on by default since Kubernetes 1.30).
           lifecycle:
             preStop:
-              exec:
-                command: ["sh", "-c", "sleep 5"]
+              sleep: { seconds: 5 }
           # Readiness gates Service routing: a Pod that isn't ready receives no new
-          # connections. Map this to "bound, warmed up, below the connection cap".
+          # connections. A TCP probe only proves that the port is open: the kernel completes
+          # the connection even while the accept loop hangs. To catch that, use an exec probe
+          # that does a HELLO and a PING.
           readinessProbe:
             tcpSocket: { port: npro }
             initialDelaySeconds: 2
@@ -64,7 +90,7 @@ spec:
             failureThreshold: 4
           resources:
             requests: { cpu: "100m", memory: "128Mi" }
-            # Memory limit should exceed max_connections x (max_payload + queue);
+            # Memory limit must exceed what max_connections x max_payload can reach;
             # see production-readiness §4.
             limits:   { cpu: "1",    memory: "512Mi" }
           securityContext:
@@ -72,20 +98,26 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: npro-server
   labels: { app: npro-server }
-  annotations:
-    # Use an L4 / passthrough load balancer for a raw binary protocol — NOT an L7/Ingress
-    # (cloud-and-orchestration §2). Example AWS annotation for an NLB:
-    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
-    # If you rely on the per-IP cap, preserve the client IP (or use PROXY protocol) so the
-    # server sees real client addresses, not the LB's (cloud-and-orchestration §4).
+  # On AWS, with the AWS Load Balancer Controller, get an NLB by adding
+  # `loadBalancerClass: service.k8s.aws/nlb` to the spec. It is internal by default; for
+  # clients outside the VPC also add:
+  # annotations:
+  #   service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
 spec:
+  # Use an L4 / passthrough load balancer for a raw binary protocol — NOT an L7/Ingress
+  # (cloud-and-orchestration §2).
   type: LoadBalancer
+  # Keeps the real client address. With the default (Cluster) connections may arrive from a
+  # node's address, and the per-IP cap then throttles unrelated clients together
+  # (cloud-and-orchestration §4).
+  externalTrafficPolicy: Local
   selector: { app: npro-server }
   ports:
     - name: npro
@@ -114,10 +146,13 @@ spec:
     matchLabels: { app: npro-server }
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    # Allow the protocol port only from designated client Pods (default-deny otherwise).
+    # Allow the protocol port only from designated clients (default-deny otherwise).
     - from:
         - podSelector:
             matchLabels: { role: npro-client }
+        # Clients that come in through the load balancer. This is a documentation range:
+        # replace it with your clients' networks, or nobody outside the cluster gets in.
+        - ipBlock: { cidr: 203.0.113.0/24 }
       ports:
         - { port: 9000, protocol: TCP }
   egress:

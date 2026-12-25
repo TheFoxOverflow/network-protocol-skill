@@ -45,9 +45,11 @@ real-time/loss-tolerant cases.
 
 ## 2. Message framing
 
-TCP and Unix stream sockets deliver a byte stream with **no message boundaries** — you
-must impose framing. (UDP/QUIC-datagram preserve datagram boundaries, so framing is
-implicit, but truncation still applies — see pitfalls §11.2.)
+TCP, TLS, Unix stream sockets, and **QUIC streams** deliver a byte stream with **no message
+boundaries** — you must impose framing. (On QUIC you can also use one stream per message and
+let the end of the stream mark the end of the message. UDP, QUIC datagrams, and WebSocket
+messages keep their boundaries, so framing is implicit, but UDP truncation still applies —
+see pitfalls §11.2.)
 
 Three strategies:
 
@@ -116,7 +118,7 @@ over hand-rolling** (see SKILL.md "Strongly consider not hand-rolling"):
 | **Protocol Buffers** | Schema evolution, cross-language, mature tooling; the safe default for structured messages. Field numbers let you add/deprecate fields safely. |
 | **FlatBuffers / Cap'n Proto** | Zero-copy reads, very low latency, large messages accessed partially. |
 | **MessagePack / CBOR** | Compact, schema-less, JSON-like; good when you want flexibility without a schema. |
-| **JSON / text** | Human-readable, easy debugging, ubiquitous; larger and slower; fine for low-rate or human-facing protocols. |
+| **JSON / text** | Human-readable, easy debugging, ubiquitous; larger and slower; fine for low-rate or human-facing protocols. Send 64-bit integers as strings: JavaScript rounds them above 2^53. |
 | **Hand-rolled binary** | Only when you need exact control of the bytes and have a reason; apply all pitfalls rules. |
 
 If you hand-roll: explicit widths, big-endian, length-prefix variable-length fields
@@ -132,7 +134,13 @@ message and break signatures.
 Design for evolution from the start — you will need to change the protocol.
 
 - **Carry a version** in the handshake (and optionally per message). Negotiate the highest
-  version both sides support.
+  version both sides support, then enforce it: reject messages that carry another one.
+- **Freeze what is read before the version is agreed on** (magic, version, length, `HELLO`).
+  If a new version changes these, old and new peers can't even tell each other so.
+- **Prevent downgrades:** on an unauthenticated connection, anyone on the path can edit the
+  `HELLO` and push both sides to the oldest, weakest version. Negotiate inside TLS/QUIC, or
+  authenticate the whole handshake afterwards. TLS can also negotiate the protocol itself,
+  without an extra round trip, via **ALPN** (security §1).
 - **Feature/capability negotiation:** exchange supported features/extensions in the
   handshake so each side knows what the other understands.
 - **Must-ignore-unknown rule:** define how a peer treats unknown message types / fields /
@@ -158,6 +166,11 @@ protocol that handles unexpected input gracefully and one with undefined behavio
   opens with a tie-break (pitfalls §10.3).
 - **Half-close semantics:** define what `BYE`/`FIN` means and how each side drains
   in-flight messages before closing (pitfalls §5.2).
+- **Planned shutdown:** give a side that wants to go away a message for it (`GOAWAY` in
+  HTTP/2 and HTTP/3, `BYE` in the reference library): "I take no new requests; reconnect
+  elsewhere." Without it, every deploy looks like a crash to long-lived clients
+  (production-readiness §3). With request IDs, include the last one you will still answer,
+  so the client knows which requests it can safely repeat.
 - **Draw the diagram** and keep it in the spec.
 
 Implement the state machine as a pure unit that takes (state, event) → (new state, actions)
@@ -175,6 +188,10 @@ If multiple requests can be in flight on one connection (pipelining/multiplexing
   connections. Design the protocol to allow interleaving (frame responses, don't require
   whole-message ordering).
 - Define limits on concurrent in-flight requests per connection (relates to flow control).
+- **Cancellation:** let the client withdraw a request, or the server finishes work nobody
+  waits for. Count a cancelled request against the limit until its work has really stopped.
+  Otherwise a client that opens and cancels in a tight loop gets unlimited work out of one
+  connection (the HTTP/2 "Rapid Reset" attack, CVE-2023-44487).
 
 ## 8. Keepalive & liveness
 
@@ -186,7 +203,9 @@ Detecting a dead or vanished peer is not automatic (pitfalls §5.1).
   lost heartbeat.
 - **TCP keepalive** (`SO_KEEPALIVE`) is a backstop but defaults to hours; tune it or rely
   on app heartbeats for timely detection.
-- Heartbeats also keep NAT/firewall mappings alive on long-lived idle connections.
+- Heartbeats also keep NAT/firewall mappings alive on long-lived idle connections, if they
+  come more often than the shortest idle timeout on the path. In clouds that is one to ten
+  minutes (cloud-and-orchestration §2).
 
 ## 9. Flow control & backpressure
 
@@ -236,10 +255,12 @@ A fixed retransmission timer is wrong on every network but the one you tested on
 and adapt, the way TCP does:
 
 - Keep a **smoothed RTT** and a **variance** estimate, updated per ACK sample
-  (exponentially weighted moving averages):
-  `SRTT ← (1−α)·SRTT + α·sample` and `RTTVAR ← (1−β)·RTTVAR + β·|SRTT − sample|`
-  with the classic α=1/8, β=1/4. Then `RTO = SRTT + 4·RTTVAR`, clamped to a sane floor
-  (e.g. ≥200 ms) and ceiling.
+  (exponentially weighted moving averages). In this order, because the variance needs the
+  *old* SRTT (RFC 6298):
+  `RTTVAR ← (1−β)·RTTVAR + β·|SRTT − sample|`, then `SRTT ← (1−α)·SRTT + α·sample`,
+  with the classic α=1/8, β=1/4. The first sample sets `SRTT = sample` and
+  `RTTVAR = sample/2`. Then `RTO = SRTT + 4·RTTVAR`, clamped to a sane floor (e.g. ≥200 ms)
+  and ceiling. Start with 1 s until there is a sample.
 - **Don't sample retransmitted packets** (Karn's rule): if a datagram was sent twice, an
   ACK for it is ambiguous — you can't tell which transmission it answers, so it must not
   update SRTT.
@@ -263,12 +284,13 @@ what TCP calls **AIMD** with a slow start:
   datagram (i.e. double per RTT) until the first loss or a threshold.
 - **Additive increase:** past the threshold, grow gently (≈ +1 datagram per RTT).
 - **Multiplicative decrease:** on loss, cut cwnd (halving is the classic choice) and set
-  the threshold to the new value; on an RTO (severe signal), fall back to slow start.
+  the threshold to the new value, at most once per RTT: several losses from the same window
+  are one congestion event. On an RTO (severe signal), fall back to slow start.
 - **Pace** sends across the RTT instead of blasting the whole window as one burst; bursts
   overflow shallow router queues even when the average rate is fine.
 - Treat **loss as the congestion signal** (and back off), optionally reacting to **ECN**
-  marks where available. Latency-sensitive designs can use delay-based signals (the BBR
-  family), but don't invent your own scheme — implement a published one.
+  marks where available. Other published schemes react to rising delay (Vegas, LEDBAT) or
+  model the path's bandwidth and RTT (BBR). Don't invent your own — implement one of these.
 
 If all of this sounds like a lot: it is, and it's the strongest argument on this page for
 using **QUIC**, which ships modern loss recovery and congestion control (NewReno/CUBIC/BBR

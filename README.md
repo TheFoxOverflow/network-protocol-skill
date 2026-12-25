@@ -34,7 +34,7 @@ script under `skills/network-protocol/assets/`.
 
 ```
 /plugin marketplace add TheFoxOverflow/network-protocol-skill
-/plugin install network-protocol
+/plugin install network-protocol@network-protocol-skill
 ```
 
 ### As a plain skill
@@ -56,12 +56,13 @@ captures, or study networking topics. No further setup is required.
 
 ```
 .claude-plugin/plugin.json          plugin manifest
+.claude-plugin/marketplace.json     lets Claude Code install the plugin from this repository
 skills/network-protocol/
   SKILL.md                          entry point: golden rules, workflow, symptom table
   references/
     pitfalls.md                     bug catalog with wrong/right code
     protocol-design.md              framing, headers, versioning, state machines, UDP reliability
-    transport-and-io.md             socket layer: read/write loops, timeouts, async, IPv6
+    transport-and-io.md             socket layer: read/write loops, timeouts, async, IPv6, QUIC, WebSocket
     security.md                     TLS/mTLS, auth, replay protection, DoS resistance
     testing.md                      chunk-boundary tests, fuzzing, fault injection, golden vectors
     production-readiness.md         observability, connection caps, graceful drain, rollout
@@ -84,6 +85,7 @@ skills/network-protocol/
 ```bash
 cd skills/network-protocol/assets
 python3 framed_protocol.py                  # loopback demo
+python3 framed_protocol.py serve            # echo server, configured by NPRO_* variables
 python3 -m pytest test_protocol.py          # test suite (needs pytest; TLS tests need cryptography)
 python3 subnetting_practice.py --selftest   # verify the subnetting drill
 ```

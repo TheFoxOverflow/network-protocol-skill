@@ -46,19 +46,19 @@ cheapest high-value tests you can write.
 
 ```python
 def test_one_byte_at_a_time():
-    frame = encode_frame(MSG_DATA, b"hello world")
+    frame = encode_frame(MsgType.DATA, b"hello world")
     reader = FrameReader()
     out = []
     for b in frame:                       # feed single bytes
         reader.feed(bytes([b]))
         out += list(reader.read_frames())
-    assert len(out) == 1 and out[0][2] == b"hello world"
+    assert len(out) == 1 and out[0].payload == b"hello world"
 
 def test_two_in_one_buffer():
     reader = FrameReader()
-    reader.feed(encode_frame(MSG_DATA, b"a") + encode_frame(MSG_DATA, b"bb"))
+    reader.feed(encode_frame(MsgType.DATA, b"a") + encode_frame(MsgType.DATA, b"bb"))
     out = list(reader.read_frames())
-    assert [f[2] for f in out] == [b"a", b"bb"]
+    assert [f.payload for f in out] == [b"a", b"bb"]
 ```
 
 If these two tests pass for arbitrary inputs, you've eliminated the most common production
@@ -77,9 +77,11 @@ self-referential length, and accidental layout changes — pitfalls §3, §4.3).
 
 ```python
 GOLDEN = [
-    (("DATA", b""),        bytes.fromhex("4e50524f 01 02 0000 00000000")),
-    (("DATA", b"\x01"),    bytes.fromhex("4e50524f 01 02 0000 00000001 01")),
-]  # magic 'NPRO', ver 01, type 02, flags 0000, len, payload
+    ((MsgType.DATA, b""),      bytes.fromhex("4e50524f 01 03 0000 00000000")),
+    ((MsgType.DATA, b"\x01"),  bytes.fromhex("4e50524f 01 03 0000 00000001 01")),
+]  # magic 'NPRO', ver 01, type 03, flags 0000, len, payload
+for message, wire in GOLDEN:
+    assert encode_frame(*message) == wire
 ```
 
 ## 4. Property-based testing
@@ -97,7 +99,7 @@ invariants over *generated* inputs:
 ## 5. Fuzzing the parser
 
 Fuzzing finds the malformed inputs you didn't think of — the crashes, hangs, and giant
-allocations from hostile data (pitfalls §4, §6.7, §10).
+allocations from hostile data (pitfalls §4, §10; security §6-7).
 
 - Tools: libFuzzer/AFL++ (C/C++/Rust), `cargo fuzz`, Go native fuzzing (`go test -fuzz`),
   Atheris (Python), Jazzer (JVM).
@@ -138,6 +140,11 @@ Test against realistic adverse conditions, ideally on the loopback so it runs in
 
 - **Linux `tc`/`netem`:** inject latency, jitter, packet loss, reordering, duplication, and
   corruption on an interface. The closest thing to "the real internet" in a test.
+  ```bash
+  sudo ip link set lo mtu 1500        # loopback's 64 KiB MTU hides segmentation bugs
+  sudo tc qdisc add dev lo root netem delay 40ms 10ms loss 2%   # each way: RTT is ~80 ms
+  sudo tc qdisc del dev lo root; sudo ip link set lo mtu 65536  # undo both afterwards
+  ```
 - **Toxiproxy:** a programmable TCP proxy that adds latency, bandwidth limits, slow-close,
   and connection cuts — scriptable from tests, cross-platform.
 - **`comcast` / clumsy (Windows):** convenience wrappers for similar effects.
@@ -156,6 +163,12 @@ Test against realistic adverse conditions, ideally on the loopback so it runs in
   (pitfalls §8.3).
 - **Half-open:** simulate a route blackhole (firewall DROP) so no FIN arrives; assert
   detection via heartbeat.
+- **Stalled reader:** connect to a peer that never reads and send until the timeout fires;
+  assert that the connection refuses further sends (pitfalls §2.4).
+- **Bounded close:** close while the peer trickles bytes; assert it returns on time and the
+  fd is gone (pitfalls §5.2).
+- **Drain:** shut the server down with one idle and one busy client. The idle one must not
+  hold it up, the busy one must get its answer (production-readiness §3).
 
 ## 9. Concurrency & race tests
 

@@ -2,25 +2,43 @@
 """Test suite for framed_protocol.py.
 
 Runs under pytest (`pytest test_protocol.py`) and also standalone with no dependencies
-(`python3 test_protocol.py`) via the runner at the bottom. The tests deliberately
-*provoke* the failures that naive framing code hides (testing §2): byte-at-a-time
-chunking, several frames in one buffer, oversized lengths, arbitrary garbage, short
-reads, and a full loopback round-trip including version negotiation and load shedding.
+(`python3 test_protocol.py`) via the runner at the bottom; the TLS tests are skipped if
+`cryptography` is missing. The tests deliberately *provoke* the failures that naive framing
+code hides (testing §2): byte-at-a-time chunking, several frames in one buffer, oversized
+lengths, arbitrary garbage, short reads and writes, truncated frames, peers that stall or
+trickle, and full loopback round-trips including version negotiation, shedding and drain.
 """
 
 from __future__ import annotations
 
 import contextlib
+import os
 import random
 import socket
+import ssl
+import tempfile
 import threading
 import time
+import unittest
+from unittest import mock
 
 import framed_protocol as fp
 from framed_protocol import (
-    Connection, Frame, FrameReader, MsgType, Server, ServerConfig,
-    FramingError, PayloadTooLarge, ReservedBitsError, HandshakeError,
-    ConnectionClosed, encode_frame, connect, echo_handler,
+    Connection,
+    ConnectionClosed,
+    Frame,
+    FrameReader,
+    FramingError,
+    HandshakeError,
+    MsgType,
+    PayloadTooLarge,
+    ProtocolTimeout,
+    ReservedBitsError,
+    Server,
+    ServerConfig,
+    connect,
+    echo_handler,
+    encode_frame,
 )
 
 
@@ -119,6 +137,17 @@ def test_reserved_flags_rejected():
     r = FrameReader()
     r.feed(fp.HEADER.pack(fp.MAGIC, fp.PROTOCOL_VERSION, MsgType.DATA, 0x0001, 0))
     with expect(ReservedBitsError):
+        list(r.read_frames())
+
+
+def test_version_is_enforced_once_negotiated():
+    frame = encode_frame(MsgType.DATA, b"x", version=2)
+    r = FrameReader()
+    r.feed(frame)
+    assert len(list(r.read_frames())) == 1      # before negotiation HELLO must stay readable
+    r.version = 1
+    r.feed(frame)
+    with expect(FramingError):
         list(r.read_frames())
 
 
@@ -232,47 +261,128 @@ def test_connection_assembles_across_short_reads():
         conn.recv()                                     # EOF after the two frames
 
 
+def test_truncated_frame_is_not_a_clean_close():
+    # EOF in the middle of a frame is data loss, not a goodbye (§2.3).
+    conn = Connection(DribbleSocket(encode_frame(MsgType.DATA, b"abcdef")[:-1]))
+    with expect(FramingError):
+        conn.recv()
+
+
 # ======================================================================================
 # Handshake / version negotiation (no sockets needed: drive both sides over a pair).
 # ======================================================================================
-def _socketpair_conns():
-    a, b = socket.socketpair()
-    return Connection(a), Connection(b)
+@contextlib.contextmanager
+def _socketpair_conns(**kwargs):
+    conns = [Connection(s, **kwargs) for s in socket.socketpair()]
+    try:
+        yield conns
+    finally:
+        for c in conns:
+            c.abort()                                   # so that close() has nothing to wait for
+        for c in conns:
+            c.close()
 
 
 def test_handshake_negotiates_version():
-    cli_sock, srv_sock = _socketpair_conns()
-    result = {}
+    with _socketpair_conns() as (cli_sock, srv_sock):
+        result = {}
 
-    def server_side():
-        result["srv"] = fp.perform_server_handshake(srv_sock)
+        def server_side():
+            result["srv"] = fp.perform_server_handshake(srv_sock)
 
-    t = threading.Thread(target=server_side)
-    t.start()
-    chosen = fp.perform_client_handshake(cli_sock)
-    t.join(2.0)
-    assert chosen == fp.PROTOCOL_VERSION
-    assert result["srv"] == fp.PROTOCOL_VERSION
-    cli_sock.close()
-    srv_sock.close()
+        t = threading.Thread(target=server_side)
+        t.start()
+        chosen = fp.perform_client_handshake(cli_sock)
+        t.join(2.0)
+        assert chosen == fp.PROTOCOL_VERSION
+        assert result["srv"] == fp.PROTOCOL_VERSION
+        for conn in (cli_sock, srv_sock):               # from here on both insist on it
+            assert conn.peer_version == conn._reader.version == chosen
 
 
 def test_handshake_rejects_non_hello_first_frame():
-    cli_sock, srv_sock = _socketpair_conns()
-    # Client sends DATA instead of HELLO; server must reject.
-    cli_sock.send(MsgType.DATA, b"surprise")
-    with expect(HandshakeError):
-        fp.perform_server_handshake(srv_sock)
-    cli_sock.close()
-    srv_sock.close()
+    with _socketpair_conns() as (cli_sock, srv_sock):
+        # Client sends DATA instead of HELLO; server must reject.
+        cli_sock.send(MsgType.DATA, b"surprise")
+        with expect(HandshakeError):
+            fp.perform_server_handshake(srv_sock)
+
+
+def test_handshake_without_common_version_fails_on_both_sides():
+    with _socketpair_conns() as (cli_sock, srv_sock):
+        cli_sock.send(MsgType.HELLO, bytes([8, 9]))
+        with expect(HandshakeError):
+            fp.perform_server_handshake(srv_sock)
+        assert cli_sock.recv().msg_type == MsgType.ERROR
+
+
+# ======================================================================================
+# Connection: what happens when the peer stalls, trickles, or stops reading.
+# ======================================================================================
+def test_idle_peer_is_judged_by_the_idle_timeout_alone():
+    # The message deadline starts with the first byte, not with the call to recv().
+    with _socketpair_conns(idle_timeout=0.4, message_timeout=0.05) as (conn, _peer):
+        start = time.monotonic()
+        with expect(ProtocolTimeout):
+            conn.recv()
+        assert time.monotonic() - start > 0.3
+
+
+def test_large_frame_survives_short_writes():
+    # Far larger than the socket buffers, so one write() cannot take all of it (§2.2).
+    payload = random.Random(5).randbytes(4 * 1024 * 1024)
+    with _socketpair_conns(idle_timeout=5.0) as (a, b):
+        t = threading.Thread(target=a.send, args=(MsgType.DATA, payload))
+        t.start()
+        assert b.recv().payload == payload
+        t.join(5.0)
+
+
+def test_failed_send_poisons_the_connection():
+    # After a timed-out send, part of a frame may be on the wire. A second frame would be
+    # spliced into the middle of the first one (§2.4).
+    with _socketpair_conns(idle_timeout=0.2) as (conn, peer):       # the peer never reads
+        with expect(ProtocolTimeout):
+            while True:
+                conn.send(MsgType.DATA, b"x" * 65536)
+        with expect(ConnectionClosed):
+            conn.send(MsgType.PING)
+        peer.abort()
+        conn.close()
+        assert conn._sock.fileno() == -1                # the descriptor is not leaked
+        with expect(ConnectionClosed):
+            conn.recv()
+
+
+def test_close_is_bounded_when_the_peer_trickles():
+    # A deadline per read is not enough: every byte would restart it (§5.2).
+    a, b = socket.socketpair()
+    stop = threading.Event()
+
+    def trickle():
+        with b, contextlib.suppress(OSError):
+            for _ in range(150):                        # 3 s, so a regression fails, not hangs
+                if stop.wait(0.02):
+                    break
+                b.sendall(b".")
+
+    t = threading.Thread(target=trickle)
+    t.start()
+    start = time.monotonic()
+    with mock.patch.object(fp, "CLOSE_TIMEOUT", 0.3):
+        Connection(a).close()
+    elapsed = time.monotonic() - start
+    stop.set()
+    t.join(2.0)
+    assert 0.2 < elapsed < 1.5, elapsed
 
 
 # ======================================================================================
 # Integration: a real loopback server, echo + ping + graceful close, and load shedding.
 # ======================================================================================
 @contextlib.contextmanager
-def running_server(**cfg):
-    server = Server(ServerConfig(host="127.0.0.1", port=0, **cfg), echo_handler)
+def running_server(handler=echo_handler, host="127.0.0.1", **cfg):
+    server = Server(ServerConfig(host=host, port=0, **cfg), handler)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     for _ in range(100):
@@ -283,7 +393,8 @@ def running_server(**cfg):
         yield server
     finally:
         server.shutdown()
-        t.join(3.0)
+        t.join(5.0)
+        assert not t.is_alive(), "serve_forever() did not return"
 
 
 def test_loopback_echo_ping_close():
@@ -309,8 +420,9 @@ def test_load_shedding_over_cap():
         first = connect(host, port)                     # holds the only slot
         first.send(MsgType.DATA, b"hold")
         assert first.recv().payload == b"hold"
-        # Second connection: handshake should fail because the server sheds us.
-        with expect(HandshakeError):
+        # The server sheds us with an ERROR, or, as it does not wait to read our HELLO, with
+        # a reset that overtakes the ERROR (§5.2).
+        with expect((HandshakeError, ConnectionClosed)):
             connect(host, port, connect_timeout=2.0, idle_timeout=2.0)
         assert server.metrics.rejected_over_cap >= 1
         first.send(MsgType.BYE)
@@ -329,6 +441,120 @@ def test_per_ip_cap_sheds_second_connection():
         assert server.metrics.rejected_per_ip >= 1
         first.send(MsgType.BYE)
         first.close()
+
+
+def test_out_of_threads_sheds_instead_of_killing_the_accept_loop():
+    real_start = threading.Thread.start
+
+    def failing_start(thread):
+        if thread._target.__name__ == "_serve_conn":
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    with running_server(max_connections=1) as server:
+        with (
+            mock.patch.object(threading.Thread, "start", failing_start),
+            expect((HandshakeError, ConnectionClosed)),
+        ):
+            connect(*server.address, idle_timeout=2.0)
+        client = connect(*server.address)               # works again: the only slot was returned
+        client.send(MsgType.BYE)
+        client.close()
+
+
+def test_default_host_serves_ipv6_and_ipv4():
+    try:
+        socket.create_server(("::1", 0), family=socket.AF_INET6).close()
+    except OSError as exc:
+        raise unittest.SkipTest("no IPv6 on this machine") from exc
+    with running_server(host=ServerConfig.host) as server:
+        for host in ("::1", "127.0.0.1"):
+            client = connect(host, server.address[1])
+            client.send(MsgType.DATA, host.encode())
+            assert client.recv().payload == host.encode()
+            client.send(MsgType.BYE)
+            client.close()
+
+
+def test_source_key_groups_addresses_one_peer_controls():
+    key = fp._source_key
+    assert key("192.0.2.1") == key("::ffff:192.0.2.1") != key("192.0.2.2")
+    assert key("2001:db8:0:1::1") == key("2001:db8:0:1:ffff::9") != key("2001:db8:0:2::1")
+    assert key("fe80::1%1") == key("fe80::2")
+
+
+# ======================================================================================
+# Graceful drain: idle peers are sent away, work in progress finishes, stragglers are cut.
+# ======================================================================================
+def _reply_only_after_shutdown(server_box):
+    """A handler that is still working on a request when shutdown() is called."""
+
+    def handler(conn):
+        while True:
+            frame = conn.recv()
+            server_box[0].shutdown()
+            time.sleep(0.2)
+            conn.send(MsgType.DATA, frame.payload)
+
+    return handler
+
+
+def _assert_drain_finishes_the_request(connect_kwargs=None, **cfg):
+    box = []
+    with running_server(_reply_only_after_shutdown(box), **cfg) as server:
+        box.append(server)
+        client = connect("127.0.0.1", server.address[1], **(connect_kwargs or {}))
+        client.send(MsgType.DATA, b"in flight")
+        assert client.recv().payload == b"in flight"
+        assert client.recv().msg_type == MsgType.BYE
+        client.close()
+
+
+def test_drain_finishes_the_request_in_progress():
+    _assert_drain_finishes_the_request()
+
+
+def test_drain_does_not_wait_for_idle_clients():
+    with running_server(drain_timeout=30.0) as server:
+        client = connect(*server.address, idle_timeout=5.0)
+        server.shutdown()
+        assert client.recv().msg_type == MsgType.BYE    # a planned goodbye, not a crash
+        client.close()
+        # leaving running_server fails unless serve_forever() returns long before 30 s
+
+
+def test_drain_cuts_off_stragglers():
+    release = threading.Event()
+    with running_server(lambda _conn: release.wait(10.0), drain_timeout=0.2) as server:
+        client = connect(*server.address, idle_timeout=5.0)
+        server.shutdown()
+        with expect(ConnectionClosed):
+            client.recv()
+        client.close()
+        release.set()
+
+
+# ======================================================================================
+# Configuration: refuse to start on values that would only misbehave later.
+# ======================================================================================
+def test_config_rejects_useless_limits():
+    for bad in ({"max_connections": 0}, {"idle_timeout": -1.0}, {"drain_timeout": float("nan")}):
+        with expect(ValueError):
+            ServerConfig(**bad)
+
+
+def test_config_from_env():
+    def load(**env):
+        with mock.patch.dict(os.environ, env, clear=True):
+            return fp.config_from_env()
+
+    assert load() == ServerConfig(port=9000)
+    cfg = load(NPRO_HOST="127.0.0.1", NPRO_MAX_CONNECTIONS="7", NPRO_IDLE_TIMEOUT="1.5")
+    assert (cfg.host, cfg.max_connections, cfg.idle_timeout) == ("127.0.0.1", 7, 1.5)
+    with expect(ValueError):
+        load(NPRO_MAX_CONNECTIONS="many")
+    with expect(KeyError):
+        load(NPRO_TLS_CLIENT_CA="ca.pem")               # must not fall back to plaintext
 
 
 # ======================================================================================
@@ -372,7 +598,7 @@ def test_message_deadline_fires_on_slow_body():
     header = fp.HEADER.pack(fp.MAGIC, fp.PROTOCOL_VERSION, MsgType.DATA, 0, 1000)
     conn = Connection(SlowSocket(header, delay=0.01),
                       idle_timeout=5.0, message_timeout=0.15)
-    with expect(fp.ProtocolTimeout):
+    with expect(ProtocolTimeout):
         conn.recv()
 
 
@@ -393,16 +619,15 @@ def test_many_tiny_frames_in_one_buffer():
 # TLS — encryption + server authentication, and mutual TLS (client authentication).
 # Certificates are generated on the fly with `cryptography`; skipped if it's unavailable.
 # ======================================================================================
-def _make_tls_materials():
+def _make_tls_materials(tmp):
     """Generate a CA, a server cert (SAN: localhost), and a client cert; return paths."""
     import datetime
-    import tempfile
+
     from cryptography import x509
-    from cryptography.x509.oid import NameOID
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
 
-    tmp = tempfile.mkdtemp(prefix="npframe-tls-")
     now = datetime.datetime.now(datetime.timezone.utc)
 
     def key():
@@ -420,6 +645,14 @@ def _make_tls_materials():
             f.write(cert_obj.public_bytes(serialization.Encoding.PEM))
         return cp, kp
 
+    def key_usage(**on):
+        off = dict.fromkeys(("digital_signature", "content_commitment", "key_encipherment",
+                             "data_encipherment", "key_agreement", "key_cert_sign", "crl_sign",
+                             "encipher_only", "decipher_only"), False)
+        return x509.KeyUsage(**(off | on))
+
+    # Python 3.13+ verifies in strict RFC 5280 mode, which rejects certificates without the
+    # key identifiers and a CA without KeyUsage. Your own test CA needs them too.
     ca_key = key()
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "npframe Test CA")])
     ca_cert = (x509.CertificateBuilder()
@@ -429,6 +662,9 @@ def _make_tls_materials():
                .not_valid_before(now - datetime.timedelta(days=1))
                .not_valid_after(now + datetime.timedelta(days=1))
                .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+               .add_extension(key_usage(key_cert_sign=True, crl_sign=True), critical=True)
+               .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+                              critical=False)
                .sign(ca_key, hashes.SHA256()))
     ca_path, _ = write("ca", ca_key, ca_cert)
 
@@ -440,7 +676,10 @@ def _make_tls_materials():
              .public_key(k.public_key())
              .serial_number(x509.random_serial_number())
              .not_valid_before(now - datetime.timedelta(days=1))
-             .not_valid_after(now + datetime.timedelta(days=1)))
+             .not_valid_after(now + datetime.timedelta(days=1))
+             .add_extension(key_usage(digital_signature=True), critical=True)
+             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                 ca_key.public_key()), critical=False))
         if san:
             b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(san)]), critical=False)
         return write(name, k, b.sign(ca_key, hashes.SHA256()))
@@ -455,24 +694,23 @@ def _make_tls_materials():
 
 
 _TLS = None
+_TLS_DIR = None                                         # deletes itself, keys included, at exit
 
 
 def _tls():
-    global _TLS
+    global _TLS, _TLS_DIR
     if _TLS is None:
         try:
             import cryptography  # noqa: F401
-        except ImportError:
-            return None
-        _TLS = _make_tls_materials()
+        except ImportError as exc:
+            raise unittest.SkipTest("cryptography is not installed") from exc
+        _TLS_DIR = tempfile.TemporaryDirectory(prefix="npframe-tls-")
+        _TLS = _make_tls_materials(_TLS_DIR.name)
     return _TLS
 
 
 def test_tls_round_trip():
     mat = _tls()
-    if mat is None:
-        print("(skipped: cryptography not installed)")
-        return
     server_ctx = fp.make_server_tls_context(mat["server_cert"], mat["server_key"])
     with running_server(max_connections=8, tls=server_ctx) as server:
         _host, port = server.address
@@ -486,26 +724,18 @@ def test_tls_round_trip():
 
 def test_tls_client_rejects_untrusted_server():
     mat = _tls()
-    if mat is None:
-        print("(skipped: cryptography not installed)")
-        return
     server_ctx = fp.make_server_tls_context(mat["server_cert"], mat["server_key"])
     with running_server(max_connections=8, tls=server_ctx) as server:
         _host, port = server.address
         # A client that does NOT trust our private CA must refuse the server cert.
-        import ssl as _ssl
-        empty_ctx = _ssl.create_default_context()       # system trust only
-        empty_ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
-        with expect((_ssl.SSLError, ConnectionClosed, OSError)):
+        empty_ctx = ssl.create_default_context()        # system trust only
+        with expect(ssl.SSLCertVerificationError):
             connect("127.0.0.1", port, tls=empty_ctx, server_hostname="localhost",
                     connect_timeout=3.0, idle_timeout=3.0)
 
 
 def test_mtls_round_trip_with_client_cert():
     mat = _tls()
-    if mat is None:
-        print("(skipped: cryptography not installed)")
-        return
     server_ctx = fp.make_server_tls_context(
         mat["server_cert"], mat["server_key"],
         require_client_cert=True, ca_file=mat["ca"])
@@ -522,9 +752,6 @@ def test_mtls_round_trip_with_client_cert():
 
 def test_mtls_rejects_client_without_cert():
     mat = _tls()
-    if mat is None:
-        print("(skipped: cryptography not installed)")
-        return
     server_ctx = fp.make_server_tls_context(
         mat["server_cert"], mat["server_key"],
         require_client_cert=True, ca_file=mat["ca"])
@@ -533,8 +760,7 @@ def test_mtls_rejects_client_without_cert():
         # No client cert presented: the TLS handshake itself must reject us before any
         # protocol byte is exchanged.
         client_ctx = fp.make_client_tls_context(ca_file=mat["ca"])
-        import ssl as _ssl
-        with expect((_ssl.SSLError, ConnectionClosed, OSError)):
+        with expect((ConnectionClosed, OSError)):
             client = connect("127.0.0.1", port, tls=client_ctx,
                              server_hostname="localhost",
                              connect_timeout=3.0, idle_timeout=3.0)
@@ -549,23 +775,50 @@ def test_mtls_rejects_client_without_cert():
         assert server.metrics.handshake_failures >= 1
 
 
+def test_tls_close_sends_close_notify():
+    # Without close_notify the peer cannot tell a finished stream from a truncated one, and
+    # strict TLS stacks report an error (security §1).
+    mat = _tls()
+    server_ctx = fp.make_server_tls_context(mat["server_cert"], mat["server_key"])
+    with running_server(tls=server_ctx) as server:
+        raw = socket.create_connection(server.address, timeout=5.0)
+        client_ctx = fp.make_client_tls_context(ca_file=mat["ca"])
+        tls_sock = client_ctx.wrap_socket(raw, server_hostname="localhost",
+                                          suppress_ragged_eofs=False)
+        client = Connection(tls_sock)
+        fp.perform_client_handshake(client)
+        client.send(MsgType.BYE)
+        assert tls_sock.recv(1) == b""                  # SSLEOFError if close_notify is missing
+        client.close()
+
+
+def test_tls_drain_finishes_the_request_in_progress():
+    mat = _tls()
+    _assert_drain_finishes_the_request(
+        {"tls": fp.make_client_tls_context(ca_file=mat["ca"]), "server_hostname": "localhost"},
+        tls=fp.make_server_tls_context(mat["server_cert"], mat["server_key"]))
+
+
 # ======================================================================================
 # Standalone runner (no pytest required).
 # ======================================================================================
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
-    passed = 0
+    passed = skipped = 0
     for t in tests:
         try:
             t()
-        except Exception as exc:                         # noqa: BLE001 - report and continue
+        except unittest.SkipTest as exc:
+            skipped += 1
+            print(f"skip  {t.__name__}: {exc}")
+        except Exception as exc:                         # report and continue
             print(f"FAIL  {t.__name__}: {type(exc).__name__}: {exc}")
         else:
             passed += 1
             print(f"ok    {t.__name__}")
-    print(f"\n{passed}/{len(tests)} tests passed")
-    return passed == len(tests)
+    print(f"\n{passed}/{len(tests)} tests passed, {skipped} skipped")
+    return passed + skipped == len(tests)
 
 
 if __name__ == "__main__":

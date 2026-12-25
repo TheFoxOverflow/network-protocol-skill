@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,7 @@ name = "npframe"
 version = "1.0.0"
 description = "A production-grade, length-prefixed framed protocol over TCP (reference implementation)."
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 keywords = ["protocol", "framing", "tcp", "networking", "wire-format"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -22,7 +22,7 @@ dependencies = []
 py-modules = ["framed_protocol"]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "mypy>=1.8", "ruff>=0.5", "hypothesis>=6", "cryptography>=42"]
+dev = ["pytest>=7", "mypy>=1.8", "ruff>=0.5", "cryptography>=42"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
@@ -31,6 +31,7 @@ testpaths = ["test_protocol.py"]
 # Type-check the wire-handling code strictly; subtle Optional/None bugs there are exactly
 # the kind that surface only against a real peer.
 [tool.mypy]
+files = ["framed_protocol.py", "subnetting_practice.py"]
 python_version = "3.10"
 warn_unused_ignores = true
 warn_redundant_casts = true

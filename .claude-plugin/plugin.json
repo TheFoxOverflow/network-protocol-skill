@@ -1,6 +1,6 @@
 {
   "name": "network-protocol",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Design, implement, review and debug network protocols (TCP/UDP/QUIC/TLS/WebSockets), packet analysis, cloud/Kubernetes networking and networking-certification study aid.",
   "author": {
     "name": "TheFoxOverflow",

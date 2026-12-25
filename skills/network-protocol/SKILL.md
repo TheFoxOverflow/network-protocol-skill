@@ -1,6 +1,8 @@
 ---
 name: network-protocol
-author: TheFoxOverflow (https://github.com/TheFoxOverflow)
+license: MIT
+metadata:
+  author: TheFoxOverflow (https://github.com/TheFoxOverflow)
 description: >-
   Use whenever the user wants to design, implement, review, or debug a network
   protocol or client/server wire communication over TCP, UDP, QUIC, TLS, WebSockets,
@@ -56,7 +58,8 @@ that is otherwise nearly guaranteed.
    common network bug.
 2. **`recv`/`read` returns *up to* N bytes, and `0` means EOF.** It routinely returns
    fewer bytes than you asked for. Always loop until you have what you need; treat a
-   `0`/empty return as the peer closing, not as "try again".
+   `0`/empty return as the peer closing, not as "try again". (On UDP it is just an empty
+   datagram: pitfalls §11.5.)
 3. **`send`/`write` may accept fewer bytes than you offered.** Always loop until the
    whole buffer is written (or use the language's `sendall`/`write_all` equivalent).
 4. **Never trust a length or count from the wire.** Bound it against a hard maximum
@@ -144,8 +147,9 @@ Follow these steps in order. Read the linked reference file at each step.
    chunks *and* two messages in one buffer; fuzz the parser; inject short reads/writes,
    delays, drops, reordering, truncation, and mid-message closes; and check golden
    wire-format vectors so the format can't silently change.
-   **`assets/test_protocol.py`** is a working suite that already does all of this against
-   the reference library — adapt it to your format rather than starting from nothing.
+   **`assets/test_protocol.py`** is a working suite that does this against the reference
+   library — adapt it to your format rather than starting from nothing. Only packet loss and
+   reordering are missing there, because they need a simulated network (testing §7).
 
 6. **Make it production-ready, not just correct.** Read
    **`references/production-readiness.md`**. Add observability (structured logs with a
@@ -153,8 +157,8 @@ Follow these steps in order. Read the linked reference file at each step.
    separate handshake timeout, graceful drain on SIGTERM, computed resource ceilings,
    externalized limits, a version-rollout plan, and load/soak/fault testing. A protocol
    that is correct on the bench but unobservable, unbounded, or undeployable is not done.
-   **`assets/framed_protocol.py`** demonstrates the cap, load shedding, graceful drain, and
-   metrics counters.
+   **`assets/framed_protocol.py`** demonstrates the cap, load shedding, graceful drain,
+   metrics counters, and limits read from the environment.
 
 7. **Run the review checklist before declaring done.** Read
    **`references/review-checklist.md`** and confirm each item, including the production
@@ -167,21 +171,28 @@ how to catch each one.
 
 ## When debugging existing network code
 
-Jump straight to **`references/pitfalls.md`** and match the symptom:
+Match the symptom and jump straight to the section. (Here and in all files, `pitfalls`,
+`design`, `transport`, `cloud` and so on are short for the file in `references/` whose name
+contains that word.)
 
-| Symptom | Most likely cause | Pitfalls section |
+| Symptom | Most likely cause | Where to look |
 |---|---|---|
-| Messages merged together or split apart | No framing / assuming 1 recv = 1 message | Framing & boundaries |
-| Truncated or short reads; missing tail bytes | Not looping on `recv`; partial read | Partial I/O |
-| Occasional garbled integers / fields | Endianness or struct-padding on the wire | Byte order & encoding |
-| Huge memory spike or OOM under load | Unbounded length field or unbounded buffer | Length fields; Backpressure |
-| Hang that never returns | Missing timeout; write-write deadlock | Timeouts; Concurrency |
-| Process dies on client disconnect | `SIGPIPE` on write to closed socket | OS & signal gotchas |
-| "Connection" stays up after peer is gone | No keepalive/heartbeat; half-open undetected | Connection lifecycle |
-| Works locally, fails over real network | Latency/loss/reordering exposes a happy-path bug | Testing; UDP-specific |
-| UDP throughput collapses under loss; link lags for everyone | Retransmission with no congestion control / fixed timer | UDP-specific §11.6; design §10 |
+| Messages merged together or split apart | No framing / assuming 1 recv = 1 message | pitfalls §1 |
+| Truncated or short reads; missing tail bytes | Not looping on `recv`; partial read | pitfalls §2 |
+| Stream corrupt after a timeout or failed send | Connection reused after half a message went out | pitfalls §2.4 |
+| Occasional garbled integers / fields | Endianness or struct-padding on the wire | pitfalls §3 |
+| Huge memory spike or OOM under load | Unbounded length field or unbounded buffer | pitfalls §4, §9 |
+| Hang that never returns | Missing timeout; write-write deadlock | pitfalls §8, §6.5 |
+| Process dies on client disconnect | `SIGPIPE` on write to closed socket | pitfalls §7.1 |
+| Last message lost, peer sees a reset instead | Closed with unread data in the receive buffer | pitfalls §5.2 |
+| "Connection" stays up after peer is gone | No keepalive/heartbeat; half-open undetected | pitfalls §5.1 |
+| Works locally, fails over real network | Latency/loss/reordering exposes a happy-path bug | testing §7; pitfalls §11 |
+| Small messages pass, large ones hang | MTU black hole | cloud §3 |
+| In the cloud, connections die after a quiet period | LB/NAT idle timeout shorter than the heartbeat | cloud §2 |
+| Errors on every deploy; new instances stay idle | No drain; long-lived connections never rebalance | production-readiness §3; cloud §7 |
+| UDP throughput collapses under loss; link lags for everyone | Retransmission with no congestion control / fixed timer | pitfalls §11.6; design §10 |
 | IPv6-only clients can't connect; v4 works | IPv4-only bind (`0.0.0.0`) / no dual-stack | transport §12 |
-| Duplicated side effects after a retry | Retrying a non-idempotent op | Timeouts & idempotency |
+| Duplicated side effects after a retry | Retrying a non-idempotent op | pitfalls §8.2 |
 
 When logs and reasoning aren't enough, **capture the traffic** and look at the actual
 bytes — see **`references/packet-analysis.md`**. Many of the bugs above have a visible
@@ -203,15 +214,15 @@ the linked file when the task calls for it.
 - **Deploy a protocol in cloud and Kubernetes networks** —
   **`references/cloud-and-orchestration.md`**. How AWS VPC, GCP networking, and Kubernetes
   CNIs change your assumptions: L4 vs L7 load balancers, LB idle timeouts that kill
-  long-lived connections (and the heartbeat that prevents it), overlay MTU, recovering the
-  real client IP (PROXY protocol) so per-IP limits work, NetworkPolicies, and graceful
-  drain wired to SIGTERM. `assets/k8s-deployment.yaml` is a worked manifest for the
-  reference server.
+  long-lived connections (and the heartbeat that prevents it), overlay MTU, seeing the real
+  client IP so per-IP limits work, NetworkPolicies, and graceful drain wired to SIGTERM, with
+  a deployment checklist. `assets/k8s-deployment.yaml` is a worked manifest for the reference
+  server.
 - **Learn networking for certifications (CCNA, Network+)** —
   **`references/learning-mode.md`**. A study-partner mode: teach-then-test with hints, the
-  CCNA 200-301 domain map, core topics (OSI/TCP-IP, subnetting, TCP/UDP, VLANs, routing,
-  NAT, ACLs) connected back to the rest of this skill, and a runnable subnetting drill
-  (`assets/subnetting_practice.py`).
+  CCNA and Network+ domain maps, core topics (OSI/TCP-IP, subnetting, TCP/UDP, VLANs,
+  routing, NAT, ACLs) connected back to the rest of this skill, and a runnable subnetting
+  drill (`assets/subnetting_practice.py`).
 
 ## Reference map
 
@@ -224,7 +235,7 @@ the linked file when the task calls for it.
 - **`references/transport-and-io.md`** — The socket/OS layer: read/write loops,
   blocking vs non-blocking vs async, event loops, timeouts, connection lifecycle,
   graceful shutdown, TCP tuning, UDP specifics, platform differences, IPv6/dual-stack
-  and name resolution.
+  and name resolution, and what changes on QUIC, WebSocket, Unix domain and raw sockets.
 - **`references/security.md`** — Untrusted peers and networks: TLS/mTLS, auth, replay
   protection, integrity, constant-time comparison, input validation, and DoS resistance.
 - **`references/testing.md`** — How to provoke the failures: parser-level tests, chunk-
@@ -234,17 +245,8 @@ the linked file when the task calls for it.
   protocol production-ready: observability (logs/metrics/tracing/health), connection caps
   and load shedding, graceful drain, resource governance, configuration, reliability,
   version rollout, and load/soak/chaos testing.
-- **`references/packet-analysis.md`** — Observing a protocol on the wire: tcpdump capture,
-  Wireshark/tshark analysis, scapy/pyshark scripting, writing a Wireshark dissector,
-  capturing in containers/Kubernetes, decrypting TLS for debugging, and a symptom→cause
-  table for wire-level diagnosis.
-- **`references/cloud-and-orchestration.md`** — Deploying a protocol in AWS VPC, GCP, and
-  Kubernetes/CNI networks: L4 vs L7 load balancers, idle timeouts, overlay MTU, real
-  client IP / PROXY protocol, NetworkPolicies, health probes, and graceful drain on
-  SIGTERM, with a deployment checklist.
-- **`references/learning-mode.md`** — A networking-certification study partner (CCNA,
-  Network+): teach-then-test approach, the CCNA 200-301 domain map, core topics connected
-  to the rest of the skill, the subnetting method, and how to run a practice session.
+- **`references/packet-analysis.md`**, **`references/cloud-and-orchestration.md`**,
+  **`references/learning-mode.md`** — See "Additional capabilities" above.
 - **`references/review-checklist.md`** — A concrete pre-ship checklist, including a
   production-readiness section; the final gate.
 - **`assets/framed_protocol.py`** — A production-grade, single-module reference *library*:
@@ -252,13 +254,14 @@ the linked file when the task calls for it.
   an O(n) incremental parser, thread-safe sends, version negotiation, optional TLS/mTLS
   (encryption plus certificate- and hostname-verified peer authentication), per-message
   and per-handshake deadlines (slowloris defense), and a server with global and per-IP
-  connection caps, load shedding, and graceful drain. Runnable
-  (`python3 framed_protocol.py` for a loopback demo).
+  connection caps, load shedding, and graceful drain. Runnable: `python3 framed_protocol.py`
+  is a loopback demo, `python3 framed_protocol.py serve` a server configured by `NPRO_*`
+  environment variables.
 - **`assets/test_protocol.py`** — A working test suite for the library (runs under pytest
   or standalone): chunk-boundary, golden vectors, bounds, fuzz, fault injection, the O(n)
-  parser, the slow-body deadline, per-IP shedding, handshake negotiation, and live TLS and
-  mutual-TLS round-trips (including rejection of an untrusted server and of a client with
-  no certificate). Adapt it to your format.
+  parser, the slow-body deadline, bounded close, drain, per-IP shedding, handshake
+  negotiation, and live TLS and mutual-TLS round-trips (including rejection of an untrusted
+  server and of a client with no certificate). Adapt it to your format.
 - **`assets/pyproject.toml`** — Packaging and tooling config (pytest, mypy, ruff) so the
   reference builds, type-checks, and lints as a real project.
 - **`assets/cross-language-notes.md`** — The same defensive patterns in Go, Rust, C, and

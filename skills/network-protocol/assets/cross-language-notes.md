@@ -41,20 +41,26 @@ let mut buf = vec![0u8; n];
 stream.read_exact(&mut buf)?; // Err(UnexpectedEof) if the stream ends early
 ```
 
-**C** — there is no helper; the loop is yours to write, and EINTR must be retried:
+**C** — there is no helper; the loop is yours to write, and EINTR must be retried. Keep
+"closed between messages" and "cut off in the middle" apart in the return value:
 ```c
-ssize_t read_exactly(int fd, void *buf, size_t n) {
+// 1 = all n bytes read, 0 = peer closed before the first one, -1 = error or cut off midway
+int read_exactly(int fd, void *buf, size_t n) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = recv(fd, (char *)buf + got, n - got, 0);
-        if (r == 0) return 0;                 // peer closed (EOF)
         if (r < 0) {
             if (errno == EINTR) continue;     // interrupted: retry
             return -1;                        // real error
         }
+        if (r == 0) {                         // EOF: clean only between messages
+            if (got == 0) return 0;
+            errno = EPROTO;
+            return -1;
+        }
         got += (size_t)r;
     }
-    return (ssize_t)got;
+    return 1;
 }
 ```
 
@@ -150,8 +156,8 @@ const length = buf.readUInt32BE(0);
 ## 4. Length-prefixed framing with a bound
 
 Read the fixed header, validate `length <= MAX` **before** allocating, then read exactly
-that many payload bytes. This single pattern prevents short-read bugs (§1) and
-length-field memory/DoS bugs (§4) at once.
+that many payload bytes. This single pattern prevents short-read bugs (pitfalls §2) and
+length-field memory/DoS bugs (pitfalls §4) at once.
 
 **Go** — clean because `io.ReadFull` does the looping:
 ```go
@@ -166,6 +172,9 @@ func readFrame(r io.Reader) ([]byte, error) {
     }
     payload := make([]byte, n)
     if _, err := io.ReadFull(r, payload); err != nil {
+        if err == io.EOF {                   // header came, body didn't: NOT a clean close
+            err = io.ErrUnexpectedEOF
+        }
         return nil, err
     }
     return payload, nil
@@ -189,28 +198,39 @@ For production, prefer `tokio_util::codec::LengthDelimitedCodec` instead of hand
 
 **C** — read header with `read_exactly`, check the bound, then read the body:
 ```c
-unsigned char hdr[4];
-if (read_exactly(fd, hdr, 4) <= 0) return -1;
-uint32_t n = ntohl(*(uint32_t *)hdr);
+uint32_t n;
+int r = read_exactly(fd, &n, sizeof n);
+if (r != 1) return r;                         // 0: peer closed cleanly between frames
+n = ntohl(n);
 if (n > MAX_PAYLOAD) return -1;               // bound BEFORE allocating
-unsigned char *payload = malloc(n);
+unsigned char *payload = malloc(n ? n : 1);   // malloc(0) may return NULL; n == 0 is valid
 if (!payload) return -1;
-if (read_exactly(fd, payload, n) <= 0) { free(payload); return -1; }
+if (read_exactly(fd, payload, n) != 1) { free(payload); return -1; }
 ```
 
-**Node.js** — accumulate across `'data'` events; emit every complete frame in the buffer:
+**Node.js** — accumulate across `'data'` events; emit every complete frame in the buffer.
+Join the chunks only when a frame is complete: a `Buffer.concat` per event copies the whole
+backlog every time, which is O(n²) for one large frame (pitfalls §9.4):
 ```js
-let acc = Buffer.alloc(0);
+let chunks = [], have = 0, need = 4;          // bytes buffered / bytes the next step needs
 socket.on('data', (chunk) => {
-  acc = Buffer.concat([acc, chunk]);
-  while (acc.length >= 4) {
-    const n = acc.readUInt32BE(0);
+  chunks.push(chunk);
+  have += chunk.length;
+  if (have < need) return;
+  let buf = Buffer.concat(chunks);
+  need = 4;
+  while (buf.length >= 4) {
+    const n = buf.readUInt32BE(0);
     if (n > MAX_PAYLOAD) { socket.destroy(); return; } // bound the length
-    if (acc.length < 4 + n) break;            // full frame not here yet
-    const payload = acc.subarray(4, 4 + n);
-    acc = acc.subarray(4 + n);                // keep the remainder
-    handleFrame(payload);
+    if (buf.length < 4 + n) { need = 4 + n; break; }   // full frame not here yet
+    handleFrame(buf.subarray(4, 4 + n));
+    buf = buf.subarray(4 + n);                // keep the remainder
   }
+  chunks = [buf];
+  have = buf.length;
+});
+socket.on('end', () => {
+  if (have > 0) socket.destroy(new Error('stream ended in the middle of a frame'));
 });
 ```
 The `while` loop matters: a single `'data'` chunk can contain several frames *and* a
@@ -226,9 +246,12 @@ deadline (pitfalls §8). Prefer absolute deadlines so retries don't reset the cl
 **Go** — deadlines are absolute and per-connection; set before each blocking call:
 ```go
 conn.SetDeadline(time.Now().Add(30 * time.Second)) // read+write
-// or context with a deadline for the whole operation:
-ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-defer cancel()
+```
+`conn.Read` and `conn.Write` know nothing about a `context`: its timeout or cancellation
+never unblocks them by itself. Turn it into a deadline (Go 1.21+):
+```go
+stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+defer stop()
 ```
 
 **Rust** (`tokio`) — wrap any future:
@@ -236,6 +259,10 @@ defer cancel()
 use tokio::time::{timeout, Duration};
 let frame = timeout(Duration::from_secs(30), read_frame(&mut stream)).await??;
 ```
+When the timeout fires, the bytes `read_exact` had already taken are lost, so the stream is
+desynchronized: close the connection, don't read the next frame. The same goes for
+`read_exact` in a `tokio::select!` branch. `Framed` with a codec keeps its buffer and is safe
+in both places.
 
 **C** — either `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)`, or pass a timeout to `poll`/`select`
 and compute the remaining time against an absolute deadline:
@@ -349,6 +376,8 @@ A fast producer must not outrun a slow consumer, or memory grows without bound (
   always bound any length before `malloc`.
 - `*(uint32_t *)ptr` casts assume alignment and host byte order — use `memcpy` into a local
   plus `ntohl`, and never dereference an unaligned wire pointer.
+- An OpenSSL `SSL *` must not be used by two threads at once, not even one reading and one
+  writing. Use one thread with non-blocking I/O, or a lock around every call.
 
 **Node.js**
 - The `'data'` event delivers arbitrary chunk boundaries: one event may be half a frame or
@@ -358,8 +387,8 @@ A fast producer must not outrun a slow consumer, or memory grows without bound (
   crashes the whole process.
 - `setTimeout` and `write()===false` do not act on their own — you must `destroy()` on
   timeout and wait for `'drain'` on backpressure.
-- `Buffer.concat` on every chunk is O(n²) for large messages; for high throughput keep a
-  list of chunks (or a ring buffer) and join once a full frame is present.
+- `subarray` shares memory with the buffer it came from: keeping one small payload keeps the
+  whole chunk alive. Copy it (`Buffer.from(payload)`) if you hold on to it.
 
 ---
 

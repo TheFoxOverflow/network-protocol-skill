@@ -1,0 +1,11 @@
+# WebStorm
+.idea/
+
+# Created by the test, lint and build commands in assets/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/

@@ -11,8 +11,8 @@ Usage:
     python3 subnetting_practice.py -n 5         # interactive quiz, 5 questions
 
 The interactive mode asks for the network address, broadcast address, usable host count,
-and usable range of a random CIDR, gives a hint on a wrong answer, then shows a worked
-solution. The self-test generates many problems and asserts the computed answers are
+and first and last usable address of a random CIDR, gives a hint on a wrong answer, then
+shows a worked solution. The self-test generates many problems and asserts the computed answers are
 internally consistent with `ipaddress`.
 """
 
@@ -79,13 +79,13 @@ class Problem:
     def octet_block_size(self) -> int:
         """The CCNA 'block size': 256 - mask value in the interesting octet, i.e. the
         increment between consecutive subnets within that octet (/20 -> 16, /26 -> 64)."""
-        return 2 ** (8 - self.prefix % 8)
+        return 1 << (8 - self.prefix % 8)
 
 
 def generate_problem(rng: random.Random) -> Problem:
-    """Build a random problem with a host address whose bits don't sit on the network
-    boundary (so 'find the network' is non-trivial). Prefixes 9..30 keep the usable-hosts
-    formula (2^h - 2) valid and the arithmetic interesting."""
+    """Build a random problem with a usable host address, never the network or broadcast
+    address itself (so 'find the network' is non-trivial). Prefixes 9..30 keep the
+    usable-hosts formula (2^h - 2) valid and the arithmetic interesting."""
     prefix = rng.randint(9, 30)
     # Random address; bias toward the common private ranges for familiarity.
     base = rng.choice([
@@ -94,13 +94,9 @@ def generate_problem(rng: random.Random) -> Problem:
         rng.randint(0xC0A80000, 0xC0A8FFFF),          # 192.168.0.0/16
         rng.randint(0x01000000, 0xDFFFFFFF),          # general unicast space
     ])
-    host_ip = str(ipaddress.IPv4Address(base))
-    network = ipaddress.ip_network(f"{host_ip}/{prefix}", strict=False)
-    return Problem(host_ip=host_ip, prefix=prefix, network=network)
-
-
-def _norm(s: str) -> str:
-    return s.strip().lower()
+    network = ipaddress.IPv4Network((base, prefix), strict=False)
+    host = network.network_address + rng.randint(1, network.num_addresses - 2)
+    return Problem(host_ip=str(host), prefix=prefix, network=network)
 
 
 def _ask(prompt: str) -> str:
@@ -110,16 +106,11 @@ def _ask(prompt: str) -> str:
         return ""
 
 
-def _check_ip(answer: str, expected: str) -> bool:
+def _check(answer: str, expected: str | int) -> bool:
     try:
-        return ipaddress.IPv4Address(_norm(answer)) == ipaddress.IPv4Address(expected)
-    except ValueError:
-        return False
-
-
-def _check_int(answer: str, expected: int) -> bool:
-    try:
-        return int(_norm(answer).replace(",", "")) == expected
+        if isinstance(expected, int):
+            return int(answer.replace(",", "")) == expected
+        return ipaddress.IPv4Address(answer.strip()) == ipaddress.IPv4Address(expected)
     except ValueError:
         return False
 
@@ -147,32 +138,35 @@ def _hint(p: Problem) -> str:
 
 def run_quiz(rng: random.Random, count: int) -> None:
     print("Subnetting practice — answer each part; blank to skip. Ctrl-C to quit.\n")
-    score = 0
+    score = asked = 0
     for i in range(1, count + 1):
         p = generate_problem(rng)
         print(f"[{i}/{count}]  Given the address  {p.cidr}")
-        parts = [
-            ("Network address", lambda a: _check_ip(a, p.network_address)),
-            ("Broadcast address", lambda a: _check_ip(a, p.broadcast)),
-            ("Number of usable hosts", lambda a: _check_int(a, p.usable_hosts)),
+        parts: list[tuple[str, str | int]] = [
+            ("Network address", p.network_address),
+            ("Broadcast address", p.broadcast),
+            ("Number of usable hosts", p.usable_hosts),
+            ("First usable address", p.first_host),
+            ("Last usable address", p.last_host),
         ]
         correct_here = 0
-        for label, check in parts:
+        for label, expected in parts:
             ans = _ask(f"    {label}? ")
-            if check(ans):
+            if _check(ans, expected):
                 print("    correct")
                 correct_here += 1
             else:
                 print(_hint(p))
                 ans2 = _ask(f"    {label} (try again)? ")
-                if check(ans2):
+                if _check(ans2, expected):
                     print("    correct")
                     correct_here += 1
                 else:
                     print("    not quite.")
         print(_solution(p))
         score += correct_here
-    print(f"Done. Score: {score}/{count * 3}.")
+        asked += len(parts)
+    print(f"Done. Score: {score}/{asked}.")
 
 
 def selftest(rounds: int = 2000) -> bool:
@@ -181,14 +175,15 @@ def selftest(rounds: int = 2000) -> bool:
     rng = random.Random(20240601)
     for _ in range(rounds):
         p = generate_problem(rng)
-        net = ipaddress.ip_network(p.cidr, strict=False)
+        net = ipaddress.IPv4Network(p.cidr, strict=False)
         assert p.network_address == str(net.network_address)
         assert p.broadcast == str(net.broadcast_address)
         assert p.usable_hosts == net.num_addresses - 2
         assert ipaddress.IPv4Address(p.first_host) == net.network_address + 1
         assert ipaddress.IPv4Address(p.last_host) == net.broadcast_address - 1
-        # The host actually lies within the computed network.
-        assert ipaddress.IPv4Address(p.host_ip) in net
+        # The given address is a usable host, so no question gives its own answer away.
+        host = ipaddress.IPv4Address(p.host_ip)
+        assert net.network_address < host < net.broadcast_address
         # Block size is a power of two and equals 2^(32-prefix).
         assert p.block_size == 2 ** (32 - p.prefix)
         # Octet block size matches the classic "256 - mask octet" method.
@@ -197,14 +192,14 @@ def selftest(rounds: int = 2000) -> bool:
 
     # A couple of fixed, hand-verified cases.
     p = Problem("192.168.1.100", 26,
-                ipaddress.ip_network("192.168.1.100/26", strict=False))
+                ipaddress.IPv4Network("192.168.1.100/26", strict=False))
     assert p.network_address == "192.168.1.64"
     assert p.broadcast == "192.168.1.127"
     assert p.usable_hosts == 62
     assert (p.first_host, p.last_host) == ("192.168.1.65", "192.168.1.126")
 
     p = Problem("10.10.10.10", 30,
-                ipaddress.ip_network("10.10.10.10/30", strict=False))
+                ipaddress.IPv4Network("10.10.10.10/30", strict=False))
     assert p.network_address == "10.10.10.8"
     assert p.broadcast == "10.10.10.11"
     assert p.usable_hosts == 2

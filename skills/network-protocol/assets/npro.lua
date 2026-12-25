@@ -42,8 +42,13 @@ local f_payload = ProtoField.bytes ("npro.payload", "Payload")
 
 npro.fields = { f_magic, f_version, f_type, f_flags, f_length, f_payload }
 
+local ef_too_long = ProtoExpert.new("npro.length.too_long", "Payload length exceeds the cap",
+    expert.group.MALFORMED, expert.severity.ERROR)
+npro.experts = { ef_too_long }
+
 local HEADER_LEN = 12
 local MAGIC = "NPRO"
+local MAX_PAYLOAD = 8 * 1024 * 1024    -- MAX_PAYLOAD in framed_protocol.py; keep them equal
 
 -- Dissect exactly one frame starting at `offset`. Returns the number of bytes consumed,
 -- or 0 after requesting desegmentation (more bytes needed).
@@ -60,6 +65,13 @@ local function dissect_one(tvb, pinfo, tree, offset)
     local length = tvb(offset + 8, 4):uint()
     local total = HEADER_LEN + length
 
+    -- A length no peer accepts is the bug or the attack you are looking for. Show it, instead
+    -- of waiting for up to 4 GiB that never come and showing nothing at all (pitfalls §4.1).
+    local too_long = length > MAX_PAYLOAD
+    if too_long then
+        total = available
+    end
+
     -- Header present but body incomplete: ask for exactly the missing bytes.
     if available < total then
         pinfo.desegment_len = total - available
@@ -73,8 +85,11 @@ local function dissect_one(tvb, pinfo, tree, offset)
     subtree:add(f_type,    tvb(offset + 5,  1))
     subtree:add(f_flags,   tvb(offset + 6,  2))
     subtree:add(f_length,  tvb(offset + 8,  4))
-    if length > 0 then
-        subtree:add(f_payload, tvb(offset + 12, length))
+    if total > HEADER_LEN then
+        subtree:add(f_payload, tvb(offset + HEADER_LEN, total - HEADER_LEN))
+    end
+    if too_long then
+        subtree:add_proto_expert_info(ef_too_long)
     end
 
     local tnum = tvb(offset + 5, 1):uint()
@@ -112,6 +127,8 @@ end
 
 -- Port-based binding. Change 9000 to your port, or use Decode As -> NPRO at runtime.
 DissectorTable.get("tcp.port"):add(9000, npro)
+-- The same port when Wireshark can decrypt the TLS around it (packet-analysis §6).
+DissectorTable.get("tls.port"):add(9000, npro)
 
 -- Heuristic alternative (more robust than a fixed port): recognize the magic on any TCP
 -- stream. Uncomment to enable.

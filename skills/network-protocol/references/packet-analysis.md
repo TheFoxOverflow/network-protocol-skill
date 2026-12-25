@@ -26,6 +26,11 @@ symptom table at the end to jump from what you see to the likely cause.
 
 ## 1. Which tool, when
 
+- **ss** (Linux) — before you capture anything: `ss -tinp 'sport = :9000'` shows the state,
+  RTT, retransmissions, and queues of every connection. A `Recv-Q` that stays above zero
+  means *your* application isn't reading; a `Send-Q` that stays means the peer or the path
+  isn't taking the data. For a listener (`ss -ltn`), `Recv-Q` is the number of connections
+  waiting for `accept`.
 - **tcpdump** — capture on a server, headless, over SSH; lightweight; write a `.pcap` for
   later. The right tool to *grab* traffic where it happens.
 - **Wireshark** — interactive analysis on your laptop: open the `.pcap`, follow streams,
@@ -61,8 +66,9 @@ sudo tcpdump -i lo -n 'tcp port 9000'
 # can leave it running until the rare bug reproduces without filling the disk.
 sudo tcpdump -i eth0 -n -s 0 -w cap.pcap -C 100 -W 10 'tcp port 9000'
 
-# Only packets with payload (drop empty ACKs) — TCP data segments only:
-sudo tcpdump -i eth0 -n 'tcp port 9000 and (tcp[tcpflags] & tcp-push != 0)'
+# Only segments that carry data, without the empty ACKs (IPv4). Don't filter on the PSH flag
+# for this: of a large write only the last segment has it, so you would miss all the others.
+sudo tcpdump -i eth0 -n 'tcp port 9000 and (((ip[2:2] - ((ip[0]&0xf)<<2)) - ((tcp[12]&0xf0)>>2)) != 0)'
 ```
 
 Key flags: `-i` interface (`any` captures all, but loses some link detail), `-n` no DNS,
@@ -131,20 +137,30 @@ Use Python when you need to generate or process packets programmatically.
 
 **scapy** — craft, sniff, and dissect:
 ```python
-from scapy.all import sniff, wrpcap, TCP, raw
+from scapy.all import IP, TCP, Raw, sniff, wrpcap
 
 # Sniff 100 packets on a port and save them (needs root / CAP_NET_RAW).
 pkts = sniff(iface="eth0", filter="tcp port 9000", count=100)
 wrpcap("out.pcap", pkts)
 
-# Pull the application payload out of each data segment for your own parsing.
+# Collect the byte stream of each direction. Test for Raw, not for p[TCP].payload: Ethernet
+# pads short packets, and the padding of an empty ACK would pass for data.
+streams = {}
 for p in pkts:
-    if TCP in p and p[TCP].payload:
-        segment = bytes(p[TCP].payload)   # feed this to your FrameReader-style parser
+    if TCP in p and Raw in p:
+        flow = (p[IP].src, p[TCP].sport, p[IP].dst, p[TCP].dport)
+        streams.setdefault(flow, {})[p[TCP].seq] = p[Raw].load   # a retransmission overwrites
+for flow, segments in streams.items():
+    data = b"".join(segments[seq] for seq in sorted(segments))   # feed this to FrameReader
 ```
-scapy is also ideal for **adversarial testing**: build a frame with a bogus length field
-or truncated body and send it to your server to confirm it rejects it cleanly (pairs with
-the fuzzing in `references/testing.md`).
+That is enough for a short, clean capture. For long or lossy ones let Wireshark reassemble:
+`tshark -r out.pcap -q -z follow,tcp,raw,0` prints the bytes of the first connection.
+
+**Adversarial testing** of your own server (bogus length, truncated body; pairs with the
+fuzzing in `references/testing.md`) needs no packet crafting: open a normal TCP connection and
+`sendall` the malformed bytes. If you build the TCP segments yourself in scapy, your kernel
+doesn't know the connection and answers the server's `SYN-ACK` with an `RST`; you then have to
+drop outgoing `RST`s with a firewall rule first.
 
 **pyshark** — drive tshark's dissectors from Python (so your Lua dissector's fields are
 available as attributes):
@@ -171,10 +187,12 @@ your frames. Two honest options:
 
 - **For debugging only**, have the client (or server) export session keys via the
   `SSLKEYLOGFILE` environment variable and point Wireshark at that keylog file
-  (Preferences → Protocols → TLS → (Pre)-Master-Secret log filename). Wireshark then
-  decrypts the stream and your dissector runs on the plaintext. Python's `ssl` can write
-  this with `SSLContext.keylog_filename`. **Never** enable this in production — it defeats
-  the encryption.
+  (Preferences → Protocols → TLS → (Pre)-Master-Secret log filename; in tshark
+  `-o tls.keylog_file:keys.log`). Wireshark then decrypts the stream and runs the dissector
+  registered for that port in the `tls.port` table. A registration in `tcp.port` alone is not
+  enough (`npro.lua` has both). Python's `ssl.create_default_context()` picks the variable up
+  by itself; for a context you build yourself, set `SSLContext.keylog_filename`. **Never**
+  enable this in production — it defeats the encryption.
 - **Capture at the plaintext boundary** instead — e.g. on the loopback side of a local TLS
   terminator, or before the client wraps the socket. Often simpler and safer than handling
   keys.
@@ -187,8 +205,10 @@ anti-pattern security §1 exists to prevent.
 - The traffic you want may be in a **different network namespace** (the container's), so
   `tcpdump` on the host's `eth0` won't see it. Run tcpdump *inside* the pod/container, or
   use `nsenter`/`kubectl debug` to enter the pod's network namespace.
-- `kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container>` attaches an
-  ephemeral container sharing the pod's network namespace, with tcpdump/tshark available.
+- `kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container> --profile=netadmin`
+  attaches an ephemeral container sharing the pod's network namespace, with tcpdump/tshark
+  available. Without the profile, tcpdump may lack the capability it needs ("Operation not
+  permitted").
 - Remember overlay networks change what you see: with a VXLAN CNI you may capture the
   encapsulated outer packets on the node and the inner packets inside the pod. See
   `references/cloud-and-orchestration.md` for the MTU/overlay implications.
@@ -200,11 +220,14 @@ anti-pattern security §1 exists to prevent.
 | Two of your messages inside one TCP segment | Receiver assumes 1 segment = 1 message | pitfalls §1.1; Follow TCP Stream |
 | One message split across segments, app mishandles tail | Missing read loop / partial read | pitfalls §2.1 |
 | Many retransmissions, growing RTT | Real packet loss / congestion on the path | `tcp.analysis.retransmission` |
-| `RST` right after connect | Server rejected/closed; or LB/firewall reset | pitfalls §5; cloud §LB/firewall |
-| Connection idle, then `RST` from a middlebox | LB/NAT idle timeout shorter than your heartbeat | design §8; cloud §LB idle timeout |
+| `RST` right after connect | Server rejected/closed; or LB/firewall reset | pitfalls §5; cloud §2, §5 |
+| `RST` instead of your last message | Closed with unread data in the receive buffer | pitfalls §5.2 |
+| Connection idle, then the next packet gets an `RST` or no answer at all | LB/NAT idle timeout shorter than your heartbeat | design §8; cloud §2 |
+| `16 03 01` where your magic should be | A TLS client on a plaintext port | security §1 |
 | Zero-window / stalled sender | Receiver not draining; backpressure | pitfalls §9 |
 | Garbled field values in your dissector | Endianness / struct padding on the wire | pitfalls §3 |
-| Large frame never completes; body trickles in | Slow-body peer (or undersized MTU fragmenting) | security §7; cloud §MTU |
+| Large frame never completes; body trickles in | Slow-body peer | security §7 |
+| Small frames pass, large ones never arrive and are retransmitted | MTU black hole | cloud §3 |
 | TLS handshake then a fatal alert | Cert/hostname/mTLS verification failed | security §1-2 |
 
 When the capture and your logs disagree, the capture is right — it's the bytes that

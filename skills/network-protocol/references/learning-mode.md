@@ -34,23 +34,57 @@ Verify against official Cisco material and practice on real or simulated gear.
 
 ## CCNA 200-301 domain map
 
-The exam is organized into six domains; use this to structure study and to locate a topic.
+**Ask for the exam date first: the blueprint changes.** The last day for v1.1 is reported as
+2 February 2027, and v2.0 applies from 3 February 2027. These dates and the v2.0 details below
+come from secondary sources (December 2026), so confirm them on Cisco's exam page.
 
-1. **Network Fundamentals** — OSI and TCP/IP models; cabling and interfaces; IPv4
+**v1.1 — six domains:**
+
+1. **Network Fundamentals** (20 %) — OSI and TCP/IP models; cabling and interfaces; IPv4
    addressing and **subnetting**; IPv6 addressing; TCP vs UDP; switching/routing concepts.
-2. **Network Access** — VLANs and trunking (802.1Q); inter-switch links; **Spanning Tree
-   Protocol** (loop prevention); EtherChannel (link aggregation); wireless fundamentals
+2. **Network Access** (20 %) — VLANs and trunking (802.1Q); inter-switch links; **Spanning
+   Tree Protocol** (loop prevention); EtherChannel (link aggregation); wireless fundamentals
    (APs, WLCs, SSIDs).
-3. **IP Connectivity** — the routing table and route selection (longest prefix match,
+3. **IP Connectivity** (25 %) — the routing table and route selection (longest prefix match,
    administrative distance, metric); static routing; **OSPF** (single-area) fundamentals;
    first-hop redundancy concepts.
-4. **IP Services** — **NAT/PAT**; DHCP and DNS; NTP; SNMP and syslog; QoS concepts;
+4. **IP Services** (10 %) — **NAT/PAT**; DHCP and DNS; NTP; SNMP and syslog; QoS concepts;
    SSH for device management.
-5. **Security Fundamentals** — access control concepts; **ACLs**; Layer 2 security (port
-   security, DHCP snooping, dynamic ARP inspection); VPNs at a concept level; AAA.
-6. **Automation and Programmability** — controller-based vs traditional networking; SDN
-   concepts; REST APIs; data formats (JSON); config management (Ansible/Puppet/Chef)
-   at a conceptual level.
+5. **Security Fundamentals** (15 %) — access control concepts; **ACLs**; Layer 2 security
+   (port security, DHCP snooping, dynamic ARP inspection); VPNs at a concept level; AAA.
+6. **Automation and Programmability** (10 %) — controller-based vs traditional networking;
+   SDN concepts; REST APIs; data formats (JSON); config management (Ansible/Terraform); AI and
+   machine learning in network operations, all at a conceptual level.
+
+**v2.0 — five domains:**
+
+1. **Network Infrastructure and Connectivity** (25 %)
+2. **Switching and Network Access** (25 %)
+3. **IP Routing** (20 %)
+4. **Network Services and Security** (20 %)
+5. **AI and Network Operations and Management** (10 %)
+
+Reported as new: OSPFv3, VRRP, SFTP/SCP, DNS troubleshooting, storm control, RA guard,
+infrastructure as code, agentic AI and choosing prompts. Reported as dropped: NTP, QoS, the
+WLC GUI, SDN architecture, REST APIs, JSON. Subnetting, VLANs, STP, OSPF, and ACLs stay, so
+time spent on them is never wasted.
+
+## CompTIA Network+ (N10-009) domain map
+
+Vendor-neutral, so no Cisco syntax. CompTIA estimates that this version retires in 2027: ask
+for the exam date here too.
+
+1. **Networking Concepts** (23 %) — OSI model, appliances, cloud concepts, ports and
+   protocols, traffic types, media and topologies, IPv4 addressing.
+2. **Network Implementation** (20 %) — static and dynamic routing, VLANs, spanning tree, MTU,
+   wireless, physical installation.
+3. **Network Operations** (19 %) — documentation, life-cycle and change management,
+   monitoring, disaster recovery, network services, access and management.
+4. **Network Security** (14 %) — encryption, PKI, IAM, MFA, segmentation, attack types and
+   defenses, physical security.
+5. **Network Troubleshooting** (24 %) — methodology, cabling and interface issues, service and
+   performance issues, tools. The symptom tables in `SKILL.md` and packet-analysis §8 make good
+   practice material.
 
 ## Core topics, briefly (and where they connect)
 
@@ -92,7 +126,8 @@ Subnetting is mechanical once you internalize the steps; speed comes from practi
    nearest multiple of the block size. `192.168.1.100/26`, block 64 → 100 falls in the .64
    subnet → network `192.168.1.64`.
 3. **Broadcast = next network − 1.** `.64` block of size 64 → broadcast `192.168.1.127`.
-4. **Usable host range** is network+1 .. broadcast−1 (for `/24`–`/30`). Here `.65`–`.126`.
+4. **Usable host range** is network+1 .. broadcast−1 (for every prefix up to `/30`). Here
+   `.65`–`.126`.
 5. **Counts.** Usable hosts per subnet = `2^host_bits − 2`. Subnets created when borrowing
    `b` bits = `2^b`. (`/31` is a special 2-host point-to-point case; `/32` is a single host.)
 
@@ -105,6 +140,15 @@ Use `assets/subnetting_practice.py`:
 ```bash
 python3 subnetting_practice.py              # interactive quiz with hints
 python3 subnetting_practice.py --selftest   # verify the generator/checker (no input)
+```
+
+The quiz needs a terminal; without one (as in a tool call) the script only runs its
+self-test. To ask the questions yourself in the conversation, generate a problem together with
+its verified solution, show the learner the first line, and keep the rest for checking:
+
+```bash
+python3 -c "import random, subnetting_practice as s
+p = s.generate_problem(random.Random()); print(p.cidr); print(s._solution(p))"
 ```
 
 Beyond subnetting, you can ask this mode to: generate practice questions on any domain

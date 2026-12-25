@@ -40,7 +40,10 @@ msg = parse(data)          # breaks the moment two messages coalesce or one spli
 ```
 ```python
 # RIGHT — frame messages (length prefix) and extract complete ones from a buffer
-buffer.extend(sock.recv(4096))
+data = sock.recv(4096)
+if not data:                                 # EOF; leftovers mean a truncated message (§2.3)
+    raise ProtocolError("closed mid-message") if buffer else ConnectionClosed()
+buffer.extend(data)
 while len(buffer) >= HEADER_LEN:
     length = int.from_bytes(buffer[:4], "big")
     if length > MAX_PAYLOAD:                 # rule 4: bound before trusting
@@ -120,8 +123,8 @@ def write_all(sock, data):
         if sent == 0:
             raise ConnectionError("connection broken (send returned 0)")
         total += sent
-# (Python's sock.sendall does exactly this — prefer it. Go: use io.Copy / a full-write
-#  loop; many languages' bare write() share this footgun.)
+# (Python's sock.sendall does exactly this — prefer it. Go's conn.Write and Rust's
+#  write_all loop as well; C's send() and Rust's bare write() share this footgun.)
 ```
 **Catch it:** A fake socket whose `send` accepts 1 byte per call must still deliver
 everything; assert the receiver sees the full message.
@@ -132,7 +135,20 @@ everything; assert the receiver sees the full message.
 On a **blocking** socket, `b""` means EOF — stop. On a **non-blocking** socket, "nothing
 available" is signaled by `EAGAIN`/`EWOULDBLOCK` (an exception or error), *not* by `b""`.
 **Right:** On EOF, finish/close. On `EAGAIN`, wait for readability (select/poll) — don't
-spin.
+spin. EOF *between* messages is a normal close; EOF with part of a message buffered is a
+truncation. Report the second as an error, or lost data passes for a clean shutdown.
+
+### 2.4 Reusing a connection after a failed or timed-out write
+**Symptom:** After one timeout under load, the peer reports a bad magic or a garbage length,
+or parses the start of one message as the body of another.
+**Cause:** A `sendall`/`write_all` that times out may already have sent part of the message,
+and you can't tell how much. The next message lands in the middle of it. A `read_exactly`
+that times out has the mirror problem: the bytes it had already taken are gone.
+**Right:** Treat a failed or timed-out write as final: refuse further sends, close, and
+reconnect. A read timeout is harmless only if the partial bytes stay in a buffer the next
+read continues from.
+**Catch it:** Send to a peer that never reads until the timeout fires; assert that the next
+send is refused.
 
 ---
 
@@ -241,26 +257,42 @@ firewall rule; assert the idle timeout fires.
 
 ### 5.2 `close()` vs `shutdown()` — losing buffered data
 **Symptom:** The last message before closing is sometimes lost.
-**Cause:** `close()` may discard unsent/unacked data depending on `SO_LINGER`, and abruptly
-tears down.
+**Cause:** On its own, `close()` keeps sending buffered data in the background. But if
+received data is still unread, or more arrives afterwards, the kernel answers with `RST` and
+throws away everything it had not sent yet. Even what did arrive can be lost: Windows discards
+it if the peer had not read it, Linux still hands it over. `SO_LINGER` with a zero timeout
+forces the same.
 **Right:** For a graceful close: `shutdown(SHUT_WR)` to signal "no more writes" (sends
-`FIN`), keep reading until you get EOF (so the peer can finish), then `close()`. Don't set
-`SO_LINGER` to 0 unless you intentionally want an abortive RST.
+`FIN`), keep reading until you get EOF (so the peer can finish), then `close()`. Over TLS,
+send `close_notify` first (security §1). Give the *whole* drain one deadline of a second or
+two: with a timeout per read, a peer that trickles bytes restarts it forever and pins the
+thread and its connection slot. Don't set `SO_LINGER` to 0 unless you intentionally want an
+abortive RST.
+**Catch it:** Close against a peer that sends one byte every 100 ms; assert that `close()`
+still returns on time.
 
 ### 5.3 `TIME_WAIT` and "Address already in use" on restart
 **Symptom:** A server can't rebind its port for a minute or two after restarting; or
 `bind` fails with `EADDRINUSE`.
 **Cause:** The side that closes first enters `TIME_WAIT` (2×MSL) to absorb stray packets.
-**Right:** Set `SO_REUSEADDR` on the listening socket before `bind` (standard for servers).
+**Right:** On Unix, set `SO_REUSEADDR` on the listening socket before `bind` (standard for
+servers). On Windows don't: `TIME_WAIT` doesn't block `bind` there, and the same flag lets
+another process bind the port you are using and take your connections; set
+`SO_EXCLUSIVEADDRUSE` instead. (Python's `socket.create_server` makes this distinction.)
 Understand `SO_REUSEPORT` (load-balancing across processes) separately. Don't "fix"
 `TIME_WAIT` by lowering MSL globally.
+**On the client side** the same state eats ports: with one connection per request, every
+closed one blocks its local port for about a minute, and after some 28,000 to the same
+destination (Linux defaults) `connect` fails with `EADDRNOTAVAIL`. Reuse connections.
 
 ### 5.4 Detecting disconnect only on write
 **Symptom:** You learn the peer is gone only when you try to send (and get `EPIPE`/`RST`),
 not while you're waiting to read.
 **Cause:** A blocked `read` won't necessarily wake on peer loss (see §5.1).
+Writing doesn't tell you promptly either: the first sends to a vanished peer succeed, because
+they only fill the send buffer, and Linux keeps retransmitting for about 15 minutes.
 **Right:** Combine read timeouts/heartbeats with proper write-error handling; don't rely on
-either alone.
+either alone. On Linux, `TCP_USER_TIMEOUT` limits how long sent data may stay unacknowledged.
 
 ### 5.5 Accept loop and listener bring-up races
 **Symptom:** Client gets connection refused at startup; server crashes when `accept`
@@ -269,7 +301,8 @@ returns an error.
 error (`ECONNABORTED`, `EMFILE`) as fatal.
 **Right:** Sequence startup (or have the client retry connect with backoff). In the accept
 loop, handle per-connection errors without killing the loop; on `EMFILE` (fd exhaustion)
-back off rather than spin.
+back off rather than spin. Failing to start a thread for the new connection is the same kind
+of error: shed that peer and keep accepting.
 
 ---
 
@@ -314,7 +347,11 @@ either reads.
 **Cause:** Two threads `send` on the same socket and their byte streams interleave; or
 shared parser state is mutated concurrently.
 **Right:** Give each socket a single owning task, or serialize writes through a lock/queue.
-Keep per-connection parser state owned by one thread. Run a race detector (§testing).
+Keep per-connection parser state owned by one thread. Run a race detector (testing §9).
+**TLS is stricter:** one reader thread plus one writer thread is fine on a plain TCP socket,
+but an OpenSSL connection (Python's `ssl` included) must not be used by two threads at once,
+not even in opposite directions. It can corrupt the session or crash the process. Let one
+thread do both, or use non-blocking/async I/O. (Go's `crypto/tls` does allow it.)
 
 ### 6.7 Reentrancy in callbacks
 **Symptom:** State corruption when a message handler triggers another send/parse that
@@ -341,8 +378,13 @@ to each `send` (Linux), or set `SO_NOSIGPIPE` (macOS/BSD). Then handle the resul
 timers).
 **Cause:** Slow syscalls (`recv`, `send`, `connect`, `accept`, `poll`) can return `-1`
 with `errno == EINTR` when a signal arrives.
-**Right:** Retry on `EINTR`. (Python ≥3.5 auto-retries per PEP 475; C/Rust-libc and some
-others do not — wrap the call in a retry loop, or use `SA_RESTART` where appropriate.)
+**Right:** Retry on `EINTR`, and recompute the remaining timeout each time, or steady signals
+postpone the deadline forever. Two calls must not simply be repeated: an interrupted
+`connect` continues in the background (wait for writability, then check `SO_ERROR`), and an
+interrupted `close` has already released the fd on Linux, so a second one may close a
+descriptor another thread just opened. (Python ≥3.5 handles this per PEP 475; C/Rust-libc
+and some others do not — wrap the call in a retry loop, or use `SA_RESTART` where
+appropriate.)
 
 ### 7.3 Nagle's algorithm vs delayed ACK → latency spikes
 **Symptom:** Small request/response round-trips inexplicably take ~40 ms.
@@ -374,7 +416,8 @@ hard-code `errno` constants.
 **Cause:** Blocking I/O with no deadline; a vanished peer never wakes you.
 **Right:** Set timeouts on connect, read, and write, plus an overall operation deadline.
 Distinguish them: a connect timeout, a per-read idle timeout, and a total deadline are
-different knobs. On timeout, fail the operation and clean up.
+different knobs. On timeout, fail the operation and clean up. Compute deadlines from a
+monotonic clock (`time.monotonic`, `CLOCK_MONOTONIC`): wall-clock time jumps.
 
 ### 8.2 Retrying non-idempotent operations
 **Symptom:** Duplicate charges, double-sends, doubled side effects after a flaky network.
@@ -425,7 +468,9 @@ channel naturally backpressures.)
 ### 9.4 Reassembly buffer never trimmed
 **Symptom:** Slow memory growth even under normal load.
 **Cause:** Extracting messages by copying but never freeing the consumed prefix.
-**Right:** Delete/advance past consumed bytes after each extracted message; reuse buffers.
+**Right:** Advance a cursor past each extracted message and drop the consumed prefix once per
+read. Moving the rest of the buffer down after every message, or re-joining all chunks on
+every read, is O(n²), which a hostile peer can use to burn your CPU.
 
 ---
 
@@ -455,7 +500,10 @@ node ID), or designate initiator/responder explicitly.
 **Symptom:** An old captured message, re-sent, is accepted again.
 **Cause:** No sequence numbers / nonces within the session.
 **Right:** Include monotonically increasing sequence numbers or nonces; reject
-out-of-window or duplicate values. (See `references/security.md` for cross-session replay.)
+out-of-window or duplicate values. TLS and QUIC already do this for you inside a session,
+except for 0-RTT data. You need your own over plain UDP, over an authenticated but
+unencrypted transport, and for messages that are stored and forwarded. (See
+`references/security.md` for cross-session replay.)
 
 ---
 
@@ -471,7 +519,7 @@ to get right).
 ### 11.2 Datagram truncation
 **Symptom:** Large datagrams silently lose their tail.
 **Cause:** `recvfrom` into a buffer smaller than the datagram truncates it; extra bytes are
-discarded (`MSG_TRUNC` flags it).
+discarded (`MSG_TRUNC` flags it). Windows reports an error instead (`WSAEMSGSIZE`).
 **Right:** Size the receive buffer for the maximum datagram (up to 65507 bytes for IPv4
 UDP), or negotiate a smaller max. Check for truncation.
 
@@ -491,11 +539,17 @@ return a small cookie the client must echo). Never let response size exceed requ
 for unverified peers.
 
 ### 11.5 Forgetting UDP has no connection
-**Symptom:** Confusion about "disconnect", or receiving datagrams from unexpected peers.
+**Symptom:** Confusion about "disconnect", or receiving datagrams from unexpected peers; a
+server that stops for everybody because of one client.
 **Cause:** UDP is connectionless; `connect()` on a UDP socket only sets a default
-destination and filters source, it doesn't establish a connection.
-**Right:** Track peers explicitly. Use `connect()` on a UDP socket to receive ICMP errors
-and filter sources when talking to a single peer.
+destination and filters source, it doesn't establish a connection. Two TCP habits do damage
+here. A read of 0 bytes is not EOF but an empty datagram, which is valid: a receive loop that
+ends on it can be switched off by anyone with one packet. And on Windows, replying to a client
+that is gone makes the *next* `recvfrom` fail with `WSAECONNRESET` (10054), although the
+socket is fine.
+**Right:** Track peers explicitly, and let the server's receive loop survive empty datagrams
+and per-peer errors. Use `connect()` on a UDP socket to receive ICMP errors and filter sources
+when talking to a single peer.
 
 ### 11.6 Retransmitting over UDP with no congestion control
 **Symptom:** Works on the LAN; over a real (lossy, shared) path throughput collapses,

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "network-protocol-skill",
+  "description": "Design, implement, review and debug network protocols.",
+  "owner": {
+    "name": "TheFoxOverflow",
+    "url": "https://github.com/TheFoxOverflow"
+  },
+  "plugins": [
+    {
+      "name": "network-protocol",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}
